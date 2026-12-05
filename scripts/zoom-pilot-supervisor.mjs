@@ -2,7 +2,7 @@
 // of SSH. It never imports SDK internals, opens a browser, or retries uncertain mail.
 import {spawn} from 'node:child_process';
 import {open, lstat} from 'node:fs/promises';
-import {dirname, resolve} from 'node:path';
+import {dirname} from 'node:path';
 import {fileURLToPath} from 'node:url';
 
 const REFUSED = 'Pilot supervisor refused';
@@ -110,6 +110,6 @@ export async function main(argv = process.argv.slice(2)) {
   const options = argumentsOf(argv);
   await supervise(options);
 }
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (import.meta.main) {
   main().catch(() => { process.stderr.write(REFUSED + '\n'); process.exitCode = 1; });
 }

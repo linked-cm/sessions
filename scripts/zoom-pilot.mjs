@@ -3,8 +3,6 @@
 // reviewed absolute executable with no arguments; it is never a shell command prefix.
 import {spawn as spawnChild} from 'node:child_process';
 import {readFile} from 'node:fs/promises';
-import {resolve} from 'node:path';
-import {fileURLToPath} from 'node:url';
 
 const REFUSED = 'Pilot operation refused';
 const own = (value, key) => Object.hasOwn(value, key);
@@ -394,6 +392,6 @@ export async function main(argv = process.argv.slice(2)) {
     await serveHost(ready, {input: process.stdin, output: process.stdout, maxFrameBytes, abort: () => abort.abort()});
   }
 }
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (import.meta.main) {
   main().catch(() => { process.stderr.write(REFUSED + '\n'); process.exitCode = 1; });
 }

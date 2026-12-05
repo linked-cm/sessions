@@ -1,5 +1,5 @@
-import '@_linked/core/ontologies/linked-core.register';
-import '@_linked/fuseki/ontologies/fuseki.register';
+import '@_linked/core/ontologies/index';
+import '@_linked/fuseki/ontologies/index';
 import {createServer, type IncomingMessage, type Server, type ServerResponse} from 'node:http';
 import {lstat, open, rename, unlink} from 'node:fs/promises';
 import {dirname} from 'node:path';

@@ -1,0 +1,133 @@
+{
+  "name": "@linked.cm/sessions",
+  "version": "0.1.0",
+  "description": "Portable Linked sessions and provider contracts",
+  "type": "module",
+  "license": "MIT",
+  "linked": {
+    "kind": "assets"
+  },
+  "main": "./lib/esm/index.js",
+  "types": "./lib/esm/index.d.ts",
+  "files": [
+    "lib",
+    "src"
+  ],
+  "sideEffects": [
+    "./src/package.ts",
+    "./lib/esm/package.js",
+    "./src/models.ts",
+    "./lib/esm/models.js",
+    "./src/shapes/*.ts",
+    "./lib/esm/shapes/*.js"
+  ],
+  "exports": {
+    ".": {
+      "types": "./lib/esm/index.d.ts",
+      "development": "./src/index.ts",
+      "import": "./lib/esm/index.js"
+    },
+    "./backend": {
+      "types": "./lib/esm/backend.d.ts",
+      "development": "./src/backend.ts",
+      "import": "./lib/esm/backend.js"
+    },
+    "./client": {
+      "types": "./lib/esm/client/index.d.ts",
+      "development": "./src/client/index.ts",
+      "import": "./lib/esm/client/index.js"
+    },
+    "./package": {
+      "types": "./lib/esm/package.d.ts",
+      "development": "./src/package.ts",
+      "import": "./lib/esm/package.js"
+    },
+    "./configuration": {
+      "types": "./lib/esm/configuration.d.ts",
+      "development": "./src/configuration.ts",
+      "import": "./lib/esm/configuration.js"
+    },
+    "./models": {
+      "types": "./lib/esm/models.d.ts",
+      "development": "./src/models.ts",
+      "import": "./lib/esm/models.js"
+    },
+    "./backend/models": {
+      "types": "./lib/esm/backend/models.d.ts",
+      "development": "./src/backend/models.ts",
+      "import": "./lib/esm/backend/models.js"
+    },
+    "./backend/zoom": {
+      "types": "./lib/esm/zoom.d.ts",
+      "development": "./src/zoom.ts",
+      "import": "./lib/esm/zoom.js"
+    },
+    "./backend/registration": {
+      "types": "./lib/esm/registration.d.ts",
+      "development": "./src/registration.ts",
+      "import": "./lib/esm/registration.js"
+    },
+    "./backend/reminders": {
+      "types": "./lib/esm/reminders.d.ts",
+      "development": "./src/reminders.ts",
+      "import": "./lib/esm/reminders.js"
+    },
+    "./calendar": {
+      "types": "./lib/esm/calendar.d.ts",
+      "development": "./src/calendar.ts",
+      "import": "./lib/esm/calendar.js"
+    },
+    "./backend/management": {
+      "types": "./lib/esm/management.d.ts",
+      "development": "./src/management.ts",
+      "import": "./lib/esm/management.js"
+    },
+    "./backend/main": {
+      "types": "./lib/esm/mainBackend.d.ts",
+      "development": "./src/mainBackend.ts",
+      "import": "./lib/esm/mainBackend.js"
+    }
+  },
+  "engines": {
+    "node": ">=24.15.0 <25"
+  },
+  "packageManager": "npm@11.19.1",
+  "scripts": {
+    "test": "vitest run --config vitest.config.ts",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "build": "tsc -p tsconfig.build.json",
+    "test:reactivity-proof": "node scripts/run-proof.mjs reactivity",
+    "test:zoom-pilot": "node scripts/run-proof.mjs zoom",
+    "test:standalone": "node scripts/run-proof.mjs standalone",
+    "test:main-host-proof": "node scripts/is-proof.mjs main-host",
+    "test:session-events-proof": "node scripts/is-proof.mjs session-events",
+    "test:reminder-restart-proof": "node scripts/is-proof.mjs reminder-restart"
+  },
+  "devDependencies": {
+    "@_linked/core": "3.0.0",
+    "@_linked/fuseki": "4.0.0",
+    "@_linked/server": "4.0.1",
+    "@linked.cm/calendar": "0.2.0",
+    "@linked.cm/sessions-ont": "0.1.0",
+    "@playwright/test": "1.59.1",
+    "@types/node": "24.19.1",
+    "esbuild": "0.25.12",
+    "typescript": "5.9.3",
+    "vitest": "4.1.9"
+  },
+  "peerDependencies": {
+    "@_linked/core": "^3.0.0",
+    "@linked.cm/notifications": "^0.1.0",
+    "@linked.cm/sessions-ont": "^0.1.0",
+    "@linked.cm/calendar": "^0.2.0"
+  },
+  "peerDependenciesMeta": {
+    "@linked.cm/calendar": {
+      "optional": true
+    }
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/linked-cm/sessions.git"
+  }
+}

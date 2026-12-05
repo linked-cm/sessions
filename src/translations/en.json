@@ -1,0 +1,5 @@
+{
+  "sessions.calendar.syncPending": "Schedule update pending. Check this session before joining.",
+  "sessions.calendar.cancelled": "This session has been cancelled.",
+  "sessions.access.denied": "You do not have permission to access this session."
+}

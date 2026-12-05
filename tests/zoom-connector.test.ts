@@ -1,0 +1,206 @@
+import {describe,expect,it,vi} from 'vitest';
+import {ZoomConnector,ZoomObservedConflict,ZoomHttp,ZoomApiError,parseZoomJson,instancePath} from '../src/zoom.js';
+import type {ZoomSettingsV1} from '../src/zoom.js';
+const ctx={organizationId:'org-a',applicationId:'app-a',environmentId:'test',branchId:'main',actorId:'actor-a'};
+const ref={connectionId:'connection-a',providerSessionId:'90071992547409931234'};
+const meeting=(overrides:Record<string,unknown>={})=>({id:ref.providerSessionId,type:2,topic:'Global session',agenda:'Practice together',
+  start_time:'2026-11-01T05:30:00Z',duration:60,timezone:'America/New_York',
+  start_url:'https://private-host-link.example.test',join_url:'https://private-join.example.test',password:'not-public',
+  settings:{approval_type:1,registration_type:1,waiting_room:true},...overrides});
+const json=(value:unknown,status=200)=>new Response(JSON.stringify(value),{status,headers:{'content-type':'application/json'}});
+function harness(handler:(url:URL,init:RequestInit)=>Promise<Response>|Response) {
+  const fetcher=vi.fn(async(input:RequestInfo|URL,init?:RequestInit)=>handler(new URL(String(input)),init!));
+  const access={token:vi.fn(async()=>({accessToken:'synthetic-private-token',hostUserId:'host-a',accountId:'account-a'}))};
+  const connector=new ZoomConnector(new ZoomHttp(access,fetcher as typeof fetch));
+  return {connector,fetcher,access};
+}
+describe('Zoom provider transport',()=>{
+  it('importExisting preserves exact IDs, paginates discovery and performs zero creates/sends',async()=>{
+    const h=harness(url=>url.pathname.endsWith('/meetings')?json({meetings:[meeting()],...(url.searchParams.has('next_page_token')?{}:{next_page_token:'next-a'})}):json(meeting()));
+    const first=await h.connector.listImportable(ctx,ref.connectionId);
+    const second=await h.connector.listImportable(ctx,ref.connectionId,first.nextCursor);
+    expect(first.items[0]?.ref.providerSessionId).toBe(ref.providerSessionId);
+    expect(second.nextCursor).toBeUndefined();
+    for(const call of h.fetcher.mock.calls)expect(call[1]?.method).toBe('GET');
+    const snapshot=await h.connector.read(ctx,ref);
+    expect(JSON.stringify(snapshot)).not.toMatch(/private-host|private-join|not-public|synthetic-private-token/);
+  });
+  it('idPrecision parses API int64 source exactly instead of stringifying an already-rounded number',()=>{
+    expect(parseZoomJson('{"id":90071992547409931234,"count":42,"label":"90071992547409931234"}')).toEqual({id:ref.providerSessionId,count:42,label:ref.providerSessionId});
+  });
+  it('returned recurring occurrences retain provider IDs and UTC times across DST without expanding rules',async()=>{
+    const h=harness(()=>json(meeting({type:8,occurrences:[
+      {occurrence_id:'after-dst',start_time:'2026-11-08T06:30:00Z',duration:60,status:'available'},
+      {occurrence_id:'before-dst',start_time:'2026-11-01T05:30:00Z',duration:60,status:'available'},
+    ]})));
+    const snapshot=await h.connector.read(ctx,ref);
+    expect(snapshot.occurrences).toHaveLength(2);
+    expect(snapshot.occurrences.find(o=>o.providerOccurrenceId==='after-dst')?.startUtc).toBe('2026-11-08T06:30:00.000Z');
+  });
+  it('concurrentEdit rejects stale observed revisions without a write and exposes an intervening read-back change',async()=>{
+    let reads=0;
+    const h=harness((_url,init)=>init.method==='PATCH'?new Response(null,{status:204}):json(meeting({topic:++reads<3?'Global session':'Changed by host'})));
+    await expect(h.connector.update(ctx,ref,{scope:'series',expectedRevision:'old',common:{title:'New title'}})).rejects.toBeInstanceOf(ZoomObservedConflict);
+    expect(h.fetcher.mock.calls.filter(c=>c[1]?.method==='PATCH')).toHaveLength(0);
+    const current=await h.connector.read(ctx,ref);
+    // Reset read fixture so the fresh preflight matches, then host edits before readback.
+    reads=1;
+    await expect(h.connector.update(ctx,ref,{scope:'series',expectedRevision:current.revision,common:{title:'New title'}})).rejects.toBeInstanceOf(ZoomObservedConflict);
+    expect(h.fetcher.mock.calls.filter(c=>c[1]?.method==='PATCH')).toHaveLength(1);
+  });
+  it('successful occurrence edits use occurrence_id and do not modify the entire series',async()=>{
+    let start='2026-11-01T05:30:00Z';
+    const h=harness((url,init)=>{
+      if(init.method==='PATCH'){
+        expect(url.searchParams.get('occurrence_id')).toBe('occ-a');
+        const body=JSON.parse(String(init.body));
+        expect(body.start_time).toBe('2026-11-01T06:30:00Z');
+        start=body.start_time;return new Response(null,{status:204});
+      }
+      return json(meeting({start_time:start}));
+    });
+    const target={...ref,providerOccurrenceId:'occ-a'};
+    const before=await h.connector.read(ctx,target);
+    const result=await h.connector.update(ctx,target,{scope:'occurrence',expectedRevision:before.revision,
+      common:{startUtc:'2026-11-01T06:30:00.000Z',endUtc:'2026-11-01T07:30:00Z'}});
+    expect(result).toMatchObject({state:'confirmed',value:{common:{startUtc:'2026-11-01T06:30:00.000Z',endUtc:'2026-11-01T07:30:00.000Z'}}});
+  });
+  it('lostCreate is uncertain with one POST and never automatically retries',async()=>{
+    const h=harness(()=>{throw new Error('synthetic response lost after commit');});
+    const result=await h.connector.create(ctx,{connectionId:ref.connectionId,
+      common:{title:'One call',kind:'meeting',startUtc:'2026-11-01T05:30:00Z',endUtc:'2026-11-01T06:30:00Z',timezone:'UTC'},
+      providerSettings:{version:1,hostUserId:'host-a'}});
+    expect(result.state).toBe('uncertain');expect(h.fetcher).toHaveBeenCalledTimes(1);
+  });
+  it('outage reports errors instead of synthesizing empty sessions and redacts response bodies',async()=>{
+    const h=harness(()=>json({error:'synthetic-private-token',url:'https://private-host-link.example.test'},401));
+    await expect(h.connector.read(ctx,ref)).rejects.toMatchObject({status:401,code:'grant-disconnected'});
+    try{await h.connector.read(ctx,ref);}catch(error){expect(String(error)).not.toMatch(/synthetic-private-token|private-host/);}
+  });
+  it('registration reads actual pending/approval state and preserves selected provider email',async()=>{
+    const h=harness((_url,init)=>init.method==='POST'?json({registrant_id:'reg-a',join_url:'https://private-link.example.test'},201):json({id:'reg-a',email:'selected@example.test',status:'pending',join_url:'https://private-link.example.test'}));
+    const result=await h.connector.register(ctx,{ref,personId:'person-a',email:'selected@example.test',displayName:'First Last',scope:'series',idempotencyKey:'request-a'});
+    expect(result).toMatchObject({state:'confirmed',value:{state:'pending',email:'selected@example.test',ref:{providerRegistrantId:'reg-a'}}});
+  });
+  it('registrant import paginates approved, pending and denied states without creating registrants',async()=>{
+    const statuses:string[]=[];const h=harness((url,init)=>{
+      expect(init.method).toBe('GET');const status=url.searchParams.get('status')!;statuses.push(status);
+      return json({registrants:[{id:'reg-'+status,email:'recipient@example.test',status}]});
+    });
+    let page=await h.connector.listRegistrants(ctx,ref);
+    expect(page.items[0]?.state).toBe('approved');
+    page=await h.connector.listRegistrants(ctx,ref,page.nextCursor);
+    expect(page.items[0]?.state).toBe('pending');
+    page=await h.connector.listRegistrants(ctx,ref,page.nextCursor);
+    expect(page.items[0]?.state).toBe('rejected');expect(page.nextCursor).toBeUndefined();
+    expect(statuses).toEqual(['approved','pending','denied']);
+  });
+  it('actual-instance endpoints use the UUID, double-encode required UUIDs and preserve unknown participants',async()=>{
+    const paths:string[]=[];const h=harness(url=>{paths.push(url.pathname);return json({participants:[{id:'',name:'Guest',join_time:'2026-11-01T05:30:00Z'}]});});
+    const page=await h.connector.attendance(ctx,{...ref,providerInstanceId:'/uuid//one=='});
+    expect(instancePath('/uuid//one==')).toBe('%252Fuuid%252F%252Fone%253D%253D');
+    expect(paths[0]).toContain(instancePath('/uuid//one=='));
+    expect(page.items[0]?.providerParticipantId).toMatch(/^observation:/);
+  });
+  it('rejects a host outside the connection grant before creating a call',async()=>{
+    const h=harness(()=>json(meeting()));
+    await expect(h.connector.create(ctx,{connectionId:ref.connectionId,
+      common:{title:'Call',kind:'meeting',startUtc:'2026-11-01T05:30:00Z',endUtc:'2026-11-01T06:30:00Z',timezone:'UTC'},
+      providerSettings:{version:1,hostUserId:'other-host'} satisfies ZoomSettingsV1})).rejects.toThrow('outside');
+    expect(h.fetcher).not.toHaveBeenCalled();
+  });
+});
+
+it('creates a scheduled test meeting with a bound host and returns a credential-free snapshot',async()=>{
+  const h=harness((url,init)=>{
+    expect(url.pathname).toBe('/v2/users/host-a/meetings');
+    expect(init.method).toBe('POST');
+    expect(JSON.parse(String(init.body))).toMatchObject({type:2,topic:'Global session',duration:60,start_time:'2026-11-01T05:30:00Z',timezone:'America/New_York'});
+    return json(meeting(),201);
+  });
+  const result=await h.connector.create(ctx,{connectionId:ref.connectionId,
+    common:{title:'Global session',kind:'meeting',startUtc:'2026-11-01T05:30:00Z',endUtc:'2026-11-01T06:30:00Z',timezone:'America/New_York'},
+    providerSettings:{version:1,hostUserId:'host-a'}});
+  expect(result).toMatchObject({state:'confirmed',value:{ref,common:{title:'Global session',startUtc:'2026-11-01T05:30:00.000Z'}}});
+  expect(JSON.stringify(result)).not.toMatch(/private-host|private-join|not-public/);
+});
+
+it.each(['001','0000001'])('rejects nonzero fractional seconds .%s before sending a mutating request',async(fraction)=>{
+  const h=harness(()=>json(meeting(),201));
+  await expect(h.connector.create(ctx,{connectionId:ref.connectionId,
+    common:{title:'Global session',kind:'meeting',startUtc:'2026-11-01T05:30:00.'+fraction+'Z',endUtc:'2026-11-01T06:30:00.'+fraction+'Z',timezone:'America/New_York'},
+    providerSettings:{version:1,hostUserId:'host-a'}})).rejects.toThrow('Zoom start_time requires whole UTC seconds');
+  expect(h.fetcher).not.toHaveBeenCalled();
+});
+
+it('cancels the selected occurrence and registrant without removing the series or sending provider reminders',async()=>{
+  const deleted:URL[]=[];
+  const h=harness((url,init)=>{
+    if(init.method==='GET')return json(meeting());
+    expect(init.method).toBe('DELETE');
+    deleted.push(url);
+    return new Response(null,{status:204});
+  });
+  const exact={...ref,providerOccurrenceId:'occurrence-a'};
+  await expect(h.connector.cancel(ctx,exact,'occurrence')).resolves.toMatchObject({state:'confirmed',value:{ref:exact,cancelled:true}});
+  await expect(h.connector.cancelRegistration(ctx,{...exact,providerRegistrantId:'registrant-a'})).resolves.toMatchObject({state:'confirmed'});
+  expect(deleted.map(url=>[url.pathname,url.searchParams.get('occurrence_id')])).toEqual([
+    ['/v2/meetings/'+ref.providerSessionId,'occurrence-a'],
+    ['/v2/meetings/'+ref.providerSessionId+'/registrants/registrant-a','occurrence-a'],
+  ]);
+  expect(deleted[0]!.searchParams.get('cancel_meeting_reminder')).toBe('false');
+  expect(deleted[0]!.searchParams.get('schedule_for_reminder')).toBe('false');
+});
+
+it('paginates actual attendance by meeting UUID and preserves individual join and leave times',async()=>{
+  const instance={connectionId:ref.connectionId,providerSessionId:ref.providerSessionId,providerInstanceId:'/actual//instance=='};
+  const h=harness((url,init)=>{
+    expect(init.method).toBe('GET');
+    expect(url.pathname).toBe('/v2/past_meetings/'+instancePath(instance.providerInstanceId)+'/participants');
+    const later=url.searchParams.get('next_page_token')==='page-2';
+    return json({participants:[{id:later?'participant-2':'participant-1',user_email:'guest@example.test',
+      join_time:'2026-11-01T05:43:00Z',leave_time:'2026-11-01T06:09:00Z'}],
+      ...(later?{}:{next_page_token:'page-2'})});
+  });
+  const first=await h.connector.attendance(ctx,instance);
+  expect(first.items[0]).toMatchObject({providerParticipantId:'participant-1',joinedAt:'2026-11-01T05:43:00Z',leftAt:'2026-11-01T06:09:00Z'});
+  const next=await h.connector.attendance(ctx,instance,first.nextCursor);
+  expect(next.items[0]?.providerParticipantId).toBe('participant-2');
+  expect(next.nextCursor).toBeUndefined();
+});
+
+it('double-encodes any slash in a past-meeting participant UUID and single-encodes an internal slash for recordings',async()=>{
+  const uuid='uuid/one==';
+  const paths:string[]=[];
+  const h=harness(url=>{paths.push(url.pathname);return json({participants:[],recording_files:[]});});
+  const instance={...ref,providerInstanceId:uuid};
+  await h.connector.attendance(ctx,instance);
+  await h.connector.recordings(ctx,instance);
+  expect(instancePath(uuid)).toBe(encodeURIComponent(uuid));
+  expect(paths).toEqual([
+    '/v2/past_meetings/'+encodeURIComponent(encodeURIComponent(uuid))+'/participants',
+    '/v2/meetings/'+encodeURIComponent(uuid)+'/recordings',
+  ]);
+});
+
+it('keeps playable recording metadata when Zoom includes caption or timeline files without IDs',async()=>{
+  const instance={connectionId:ref.connectionId,providerSessionId:ref.providerSessionId,providerInstanceId:'/actual//instance=='};
+  const h=harness((url,init)=>{
+    expect(init.method).toBe('GET');
+    expect(url.pathname).toBe('/v2/meetings/'+instancePath(instance.providerInstanceId)+'/recordings');
+    return json({recording_play_passcode:'example-private-passcode',download_access_token:'example-private-token',
+      recording_files:[
+        {id:'recording-a',file_type:'MP4',status:'completed',play_url:'https://private.example.test/video'},
+        {file_type:'CC',download_url:'https://private.example.test/captions'},
+        {file_type:'TIMELINE',download_url:'https://private.example.test/timeline'},
+      ]});
+  });
+  const result=await h.connector.recordings(ctx,instance);
+  expect(result).toEqual({items:[{id:'recording-a',providerInstanceId:instance.providerInstanceId,state:'available'}]});
+  expect(JSON.stringify(result)).not.toContain('private');
+});
+
+it('still rejects a playable recording missing its ID so malformed records cannot overwrite metadata',async()=>{
+  const h=harness(()=>json({recording_files:[{file_type:'MP4',status:'completed'}]}));
+  await expect(h.connector.recordings(ctx,{...ref,providerInstanceId:'instance-a'})).rejects.toThrow('Zoom identifier');
+});

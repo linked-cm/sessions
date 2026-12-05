@@ -1,0 +1,1 @@
+export function route(request:{headers:Record<string,string|undefined>;url:string;method:string},config:{host:string;upstream:string;datasets:{name:string;credentials:{username:string;password:string}}[]}):string|null;

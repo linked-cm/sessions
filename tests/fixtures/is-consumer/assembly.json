@@ -1,0 +1,40 @@
+{
+  "schema": 1,
+  "node": "24.22.0",
+  "npm": "11.19.1",
+  "pins": {
+    "@_linked/core": "2.46.0",
+    "@_linked/react": "2.1.0",
+    "@_linked/server": "3.14.0",
+    "@_linked/server-utils": "1.17.0",
+    "@_linked/auth": "3.21.0",
+    "@_linked/cli": "1.61.0",
+    "@_linked/fuseki": "3.9.2",
+    "react": "19.3.0",
+    "react-dom": "19.3.0",
+    "@playwright/test": "1.64.0",
+    "esbuild": "0.28.2",
+    "vite": "6.4.4",
+    "typescript": "5.9.3",
+    "vitest": "4.1.11",
+    "@types/node": "24.19.2"
+  },
+  "singletons": [
+    "@_linked/core",
+    "@_linked/react",
+    "react",
+    "react-dom"
+  ],
+  "artifacts": {
+    "@linked.cm/sessions": "0.1.0",
+    "@linked.cm/notifications": "0.1.0",
+    "@linked.cm/sessions-ont": "0.1.0",
+    "@linked.cm/notifications-ont": "0.1.0",
+    "@linked.cm/calendar": "0.1.1"
+  },
+  "initialNotificationsRevision": "88312a0ec279ced69a6a557aa25a67e666994e7f",
+  "calendarBuild": "existing-calendar-build",
+  "supplementary": {
+    "rrule": "2.8.1"
+  }
+}

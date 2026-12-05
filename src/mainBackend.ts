@@ -1,0 +1,36 @@
+/** Supported main-only backend composition. Importing starts no work or credential reads. */
+export {createMainZoomServices} from './backend/main/composition.js';
+export type {MainZoomServicesOptions} from './backend/main/composition.js';
+export {MainSessionStore,SessionProcessCoordinator} from './backend/main/context.js';
+export type {MainSessionBinding} from './backend/main/context.js';
+export {MainGraphZoomGrantStore} from './backend/main/grants.js';
+export {MainZoomOAuth} from './backend/main/oauth.js';
+export type {MainZoomOAuthOptions} from './backend/main/oauth.js';
+export {MainZoomConnector} from './backend/main/provider.js';
+export type {MainZoomProviderOptions,MainProviderOperation,MainProviderTarget} from './backend/main/provider.js';
+export {MainSessionSyncService} from './backend/main/sync.js';
+export type {MainSyncOptions,MainSyncResult} from './backend/main/sync.js';
+export {MainZoomCommandService} from './backend/main/commands.js';
+export type {MainZoomCommand,MainCommandOptions} from './backend/main/commands.js';
+export {MainRegistrationService} from './backend/main/registration.js';
+export type {MainRegistrationOptions} from './backend/main/registration.js';
+export {MainGraphRegistrationRepository} from './backend/main/registrationRepository.js';
+export type {WorkflowRegistrationRecord,WorkflowRegistrationRepository} from './backend/main/registrationTypes.js';
+export {MainSessionOrganizerService} from './backend/main/organizer.js';
+export type {MainOrganizerOptions} from './backend/main/organizer.js';
+export {MainReminderPolicyStore,ReminderSettingsConflictError,ReminderSettingsUnavailableError} from './backend/main/reminderPolicies.js';
+export type {ReminderPolicyWrite,ReminderSettingsOperation,ProviderAudienceSelection} from './backend/main/reminderPolicies.js';
+export {MainZoomBackendTasks,MainZoomWebhook} from './backend/main/tasks.js';
+export type {MainZoomTaskOptions} from './backend/main/tasks.js';
+export {SessionEvents} from './backend/live/SessionEvents.js';
+export type {SessionEventClock,SessionEventSubscription,SessionEventsOptions} from './backend/live/SessionEvents.js';
+
+export {createSessionRuntime} from './backend/host/composition.js';
+export type {SessionRuntime,ReadySessionRuntime} from './backend/host/composition.js';
+export {createSessionHttpHandler,sessionHostRoutes} from './backend/host/http.js';
+export type {SessionRuntimeOptions,SessionHostChannel,SessionHostVerifier,SessionHostRequest,VerifiedSessionHostRequest,SessionHostOperation,SessionHostResource} from './backend/host/types.js';
+export {MainZoomOAuthSetupError} from './backend/main/oauth.js';
+export {createMainProviderRegistry,ProviderRegistrySetupRequiredError,ProviderRegistryUnavailableError} from './backend/main/registryReconciliation.js';
+export type {ProviderRegistryResult} from './backend/main/registryReconciliation.js';
+export {verifyZoomWebhook} from './backend/providers/zoom/ZoomWebhookVerification.js';
+export type {ZoomWebhookBinding,ZoomWebhookResult,VerifiedZoomEvent} from './backend/providers/zoom/ZoomWebhookVerification.js';

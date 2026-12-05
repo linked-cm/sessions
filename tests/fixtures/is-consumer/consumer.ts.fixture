@@ -1,0 +1,56 @@
+import {
+  createSessionRuntime,
+  createSessionHttpHandler,
+  sessionHostRoutes,
+  SessionEvents,
+  type SessionRuntimeOptions,
+  type SessionHostVerifier,
+} from "@linked.cm/sessions/backend/main";
+import {
+  SessionReminderWorkSource,
+  GraphSessionReminderReader,
+  projectSessionReminders,
+  type SessionReminderWorkSourceOptions,
+} from "@linked.cm/sessions/backend/reminders";
+import {
+  createSessionEventClient,
+  createSessionDtoRefresher,
+  type SessionEventClientOptions,
+} from "@linked.cm/sessions/client";
+import {
+  MainGraphRegistrationRepository,
+  type RegistrationRecord,
+  type WorkflowRegistrationRecord,
+} from "@linked.cm/sessions/backend/registration";
+type Inputs = [
+  SessionRuntimeOptions,
+  SessionHostVerifier,
+  SessionReminderWorkSourceOptions,
+  SessionEventClientOptions,
+  RegistrationRecord,
+  WorkflowRegistrationRecord,
+];
+void [
+  createSessionRuntime,
+  createSessionHttpHandler,
+  sessionHostRoutes,
+  SessionEvents,
+  SessionReminderWorkSource,
+  GraphSessionReminderReader,
+  projectSessionReminders,
+  createSessionEventClient,
+  createSessionDtoRefresher,
+  MainGraphRegistrationRepository,
+];
+
+// The public source and packed declarations must agree on fallback retirement.
+import * as SessionClient from '@linked.cm/sessions/client';
+import type {SessionManagementViewsOptions,SessionManagementViews} from '@linked.cm/sessions/client';
+type Assert<T extends true> = T;
+type NoPollingExports = Assert<Extract<keyof typeof SessionClient,
+  'createSessionRefreshAdapter' | 'DEFAULT_SESSION_REFRESH_INTERVAL_MS'> extends never ? true : false>;
+type NoPollingViewOptions = Assert<Extract<keyof SessionManagementViewsOptions,
+  'scopeKey' | 'environment' | 'mode' | 'intervalMs'> extends never ? true : false>;
+type NoPollingViewMethods = Assert<Extract<keyof SessionManagementViews,
+  'setMode' | 'refreshNow'> extends never ? true : false>;
+void [SessionClient.browserSessionRefreshEnvironment,SessionClient.createSessionManagementViews];

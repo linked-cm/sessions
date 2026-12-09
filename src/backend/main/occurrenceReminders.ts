@@ -65,7 +65,7 @@ function decode(value:string):OccurrenceReminderManifest{
 
 /** Backend-only revision storage. The caller still owns policy, authority and the last-mile lock. */
 export class OccurrenceReminderStore extends MainSessionStore {
-  constructor(binding:MainSessionBinding,private readonly coordinator:SessionProcessCoordinator){super(binding);}
+  constructor(binding:MainSessionBinding,private readonly coordinator:SessionProcessCoordinator,private readonly allSeriesRegistrants=false){super(binding);}
 
   private async inOccurrence<T>(ctx:AuthorizedMainContext,id:string,operation:()=>Promise<T>):Promise<T>{
     const path=await this.occurrenceSchedulePath(ctx,id);
@@ -174,7 +174,7 @@ export class OccurrenceReminderStore extends MainSessionStore {
         return {occurrenceId:row.id,providerOccurrenceId:row.providerOccurrenceId,cancelled:row.state==='cancelled'};
       });
       const currentCoverage=providerRegistryCoverageRevision(ctx,{connectionId,providerAccountId:connection.providerAccountId,
-        sessionId,providerSessionId,mode,occurrences});
+        sessionId,providerSessionId,mode,occurrences,allSeriesRegistrants:this.allSeriesRegistrants});
       const occurrence=occurrences.find(row=>row.occurrenceId===configuration.occurrenceId);
       const scheduledMeeting=mode==='zoom:scheduled:v1';
       if(currentCoverage!==coverageRevision||!occurrence||occurrence.cancelled||

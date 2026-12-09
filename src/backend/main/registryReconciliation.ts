@@ -5,6 +5,8 @@ import type {SessionProvider} from '../../contracts/provider.js';
 import {ZoomPrivateCodec} from '../providers/zoom/ZoomPrivateCodec.js';
 import {MainSessionStore,SessionProcessCoordinator,mainScope,sessionSchedulePath,SessionMainAccessError,identifier,type MainSessionBinding} from './context.js';
 import type {ProviderSnapshot} from '../../contracts/provider.js';
+import type {ProviderRegistryConfiguration} from '../configuration.js';
+import {seriesRegistrantAudience} from './seriesRegistrantAudience.js';
 import {providerRegistryCoverageRevision,deriveProviderRegistrationMode,type ProviderRegistrationMode} from './registryCoverage.js';
 import {ZoomApiError} from '../providers/zoom/ZoomHttp.js';
 import {MainProviderRegistrantCollector,ProviderRegistrantCollectionError,type ProviderRegistrantCollectionRequest} from './collectProviderRegistrants.js';
@@ -297,7 +299,7 @@ function readProviderRegistrySnapshot(value:unknown):ProviderRegistryReadSnapsho
     return Object.freeze({connectionId:text(connectionId),providerSessionId:text(providerSessionId),revision:text(revision),mode,cancelled,occurrences:Object.freeze(occurrences)});
   }catch{unavailable();}
 }
-function coverageRequests(snapshot:RegistrySnapshot,provider:ProviderRegistryReadSnapshot,now:number):readonly ProviderRegistrantCollectionRequest[]|null {
+function coverageRequests(snapshot:RegistrySnapshot,provider:ProviderRegistryReadSnapshot,now:number,allSeriesRegistrants:boolean):readonly ProviderRegistrantCollectionRequest[]|null {
   try{
     if(typeof now!=='number'||!Number.isFinite(now))unavailable();
     const clock=new Date(now).getTime();
@@ -335,9 +337,10 @@ function coverageRequests(snapshot:RegistrySnapshot,provider:ProviderRegistryRea
     }
     if(fresh.size===0||fresh.size!==active.size)return null;
     for(const id of fresh)if(!active.has(id))return null;
+    if(![...active.values()].some(row=>row.endUtc>clock))return null;
     const requests:ProviderRegistrantCollectionRequest[]=[];
     for(const row of active.values()){
-      if(!(row.endUtc>clock))continue;
+      if(!allSeriesRegistrants&&!(row.endUtc>clock))continue;
       requests.push(Object.freeze({occurrenceId:row.id,ref:Object.freeze({connectionId:provider.connectionId,providerSessionId:provider.providerSessionId,providerOccurrenceId:row.providerOccurrenceId})}));
     }
     return requests.length===0?null:Object.freeze(requests);
@@ -379,7 +382,7 @@ class RegistryDomainAccess extends MainSessionStore {
   private readonly reauthorize:()=>Promise<void>;
   private readonly coordinator:SessionProcessCoordinator;
   private site:ProviderRegistryDiagnostic['site']='domain-admission';
-  constructor(binding:MainSessionBinding,coordinator:SessionProcessCoordinator,context:AuthorizedMainContext,sessionId:string,reauthorize:()=>Promise<void>,private readonly report:RegistryReporter){
+  constructor(binding:MainSessionBinding,coordinator:SessionProcessCoordinator,context:AuthorizedMainContext,sessionId:string,reauthorize:()=>Promise<void>,private readonly report:RegistryReporter,private readonly allSeriesRegistrants:boolean){
     super(binding);
     if(typeof coordinator?.runSchedule!=='function'||typeof reauthorize!=='function')throw new TypeError('Registry domain access refused');
     let organizationId:unknown,applicationId:unknown,environmentId:unknown,actorId:unknown,branchId:unknown,copiedSession:unknown;
@@ -449,7 +452,7 @@ class RegistryDomainAccess extends MainSessionStore {
           if(row===undefined)unavailable();
           membership.push({occurrenceId:row.id,providerOccurrenceId:row.providerOccurrenceId,cancelled:row.state==='cancelled'});
         }
-        const computed=providerRegistryCoverageRevision(this.context,{connectionId:snapshot.connectionId,providerAccountId:snapshot.providerAccountId,sessionId:snapshot.sessionId,providerSessionId:snapshot.providerSessionId,mode,occurrences:membership});
+        const computed=providerRegistryCoverageRevision(this.context,{connectionId:snapshot.connectionId,providerAccountId:snapshot.providerAccountId,sessionId:snapshot.sessionId,providerSessionId:snapshot.providerSessionId,mode,occurrences:membership,allSeriesRegistrants:this.allSeriesRegistrants});
         if(computed!==coverageValue)accessDenied();
         written={health:'synced',lastCompleteAt:new Date(completeValue),coverageRevision:coverageValue,registryRefreshEvidence:'',registryRefreshEpoch:''};
       }else{
@@ -589,7 +592,7 @@ type ProviderRegistryFactoryOptions={
   automation?:{context:AuthorizedMainContext;runAutomation<T>(work:()=>Promise<T>):Promise<T>};
 }&(
   |{configuration?:undefined;routing?:Pick<ProviderRegistryRouting,'ensure'|'ensureWithRepairReservation'>}
-  |{configuration:{locale:string};routing:Pick<ProviderRegistryRouting,'ensure'|'ensureWithRepairReservation'>}
+  |{configuration:ProviderRegistryConfiguration;routing:Pick<ProviderRegistryRouting,'ensure'|'ensureWithRepairReservation'>}
 );
 export function createMainProviderRegistry(options:ProviderRegistryFactoryOptions):{reconcile(context:AuthorizedMainContext,input:{sessionId:string}):Promise<ProviderRegistryResult>;audit(sessionId?:string):Promise<void>;isRefreshing(sessionId:string):boolean;ownsCollection(sessionId:string,epoch:string):boolean} {
   let observer:ProviderRegistryDiagnosticObserver|undefined;
@@ -613,6 +616,7 @@ export function createMainProviderRegistry(options:ProviderRegistryFactoryOption
     listRegistrants=provider.listRegistrants.bind(provider);
   }catch{throw new TypeError('Provider registry reconciler refused');}
   let locale:string|undefined;
+  const allSeriesRegistrants=options.configuration?.allSeriesRegistrants===true;
   if(options.configuration!==undefined){
     let configured:unknown;
     try{configured=Reflect.get(options.configuration,'locale');}catch{throw new TypeError('Canonical BCP 47 locale required');}
@@ -705,7 +709,7 @@ export function createMainProviderRegistry(options:ProviderRegistryFactoryOption
     });}catch(error){report('domain-admission',error);knownFailure(error);}
   }};
   async function sweep(ctx:AuthorizedMainContext,sessionId:string,authority:()=>Promise<void>,report:RegistryReporter):Promise<ProviderRegistryResult> {
-    const domain=new RegistryDomainAccess(binding,coordinator,ctx,sessionId,authority,report);
+    const domain=new RegistryDomainAccess(binding,coordinator,ctx,sessionId,authority,report,allSeriesRegistrants);
     await domain.preflight();
     if(locale===undefined)throw new ProviderRegistrySetupRequiredError();
     let capturedNow=Number.NaN;
@@ -778,13 +782,14 @@ export function createMainProviderRegistry(options:ProviderRegistryFactoryOption
       await holdInterruptedRefresh();
       return diagnostic('setup-required');
     }
-    const requests=coverageRequests(snapshot,provider,capturedNow);
+    const useSeriesAudience=allSeriesRegistrants&&mode.startsWith('zoom:recurring:');
+    const requests=coverageRequests(snapshot,provider,capturedNow,useSeriesAudience);
     if(requests===null){await holdInterruptedRefresh();return diagnostic('setup-required');}
     let coverage:string;
     try{
       const membership:{occurrenceId:string;providerOccurrenceId:string;cancelled:boolean}[]=[];
       for(let index=0;index<snapshot.occurrences.length;index+=1){const row=snapshot.occurrences[index];if(row===undefined)unavailable();membership.push({occurrenceId:row.id,providerOccurrenceId:row.providerOccurrenceId,cancelled:row.state==='cancelled'});}
-      coverage=providerRegistryCoverageRevision(ctx,{connectionId:snapshot.connectionId,providerAccountId:snapshot.providerAccountId,sessionId:snapshot.sessionId,providerSessionId:snapshot.providerSessionId,mode,occurrences:membership});
+      coverage=providerRegistryCoverageRevision(ctx,{connectionId:snapshot.connectionId,providerAccountId:snapshot.providerAccountId,sessionId:snapshot.sessionId,providerSessionId:snapshot.providerSessionId,mode,occurrences:membership,allSeriesRegistrants});
     }catch{return diagnostic('setup-required');}
     const mature=(audience.health==='synced'||audience.health==='refreshing')&&
       audience.coverageRevision===coverage&&audience.lastCompleteAt!==undefined;
@@ -803,13 +808,16 @@ export function createMainProviderRegistry(options:ProviderRegistryFactoryOption
     let savedRefreshEvidence=false;
     const guard=async():Promise<void>=>{await domain.checkCurrent(snapshot);};
     const projection=createProviderRegistrySessionPort({binding,codec,coordinator,context:ctx,sessionId,reauthorize:guard,now:()=>new Date(capturedNow)});
-    const reminders=new OccurrenceReminderStore(binding,coordinator);
+    const reminders=new OccurrenceReminderStore(binding,coordinator,allSeriesRegistrants);
     try{
       if(collection.occurrences.length!==requests.length)unavailable();
-      const collected=collection.occurrences.map((fetched,index)=>{
-        if(!fetched||requests[index]?.occurrenceId!==fetched.occurrenceId)unavailable();
-        return {providerAccountId:snapshot.providerAccountId,occurrenceId:fetched.occurrenceId,registrants:fetched.registrants};
-      });
+      for(const [index,fetched] of collection.occurrences.entries()){
+        if(requests[index]?.occurrenceId!==fetched.occurrenceId)unavailable();
+      }
+      const activeTargets=new Set(snapshot.occurrences.filter(row=>row.state==='scheduled'&&row.endUtc>capturedNow).map(row=>row.id));
+      const recipientGroups=useSeriesAudience?seriesRegistrantAudience(ctx,codec,collection.occurrences,activeTargets):collection.occurrences;
+      const collected=recipientGroups.map(fetched=>({providerAccountId:snapshot.providerAccountId,
+        occurrenceId:fetched.occurrenceId,registrants:fetched.registrants}));
       const stable=new Map<string,readonly ProviderRegistryObservation[]>();
       const scheduled=new Map(snapshot.occurrences.map(occurrence=>[occurrence.id,occurrence]));
       const rosterWitnesses=new Map(collected.map(group=>{

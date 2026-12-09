@@ -2,6 +2,12 @@ import type {SessionRuntimeBinding} from '../contracts/runtime.js';
 import {isSessionRecord} from '../contracts/runtime.js';
 export type {SessionRuntimeBinding} from '../contracts/runtime.js';
 
+export type ProviderRegistryConfiguration = {
+  locale: string;
+  /** Use the approved union of all dates in the same recurring Zoom series. */
+  allSeriesRegistrants?: boolean;
+};
+
 export type SessionCallbackKind = 'oauthRedirect' | 'webhook' | 'deauthorization';
 
 /** References name server-side secrets. Actual values must never enter this object. */
@@ -44,7 +50,7 @@ export interface SessionStartupConfiguration {
     enabled: true;
   };
   /** Explicit registry locale. Absent preserves ordinary non-registry runtime. */
-  providerRegistry?: {locale: string};
+  providerRegistry?: ProviderRegistryConfiguration;
   /** Optional Create Now management resource; independent from connection and sending. */
   managementResource?: {enabled: boolean};
 }
@@ -61,6 +67,7 @@ export interface SessionConfigurationValidation {
   deliveryEnabled: boolean;
   maintenanceEnabled: boolean;
   managementEnabled: boolean;
+  registryAudience?: 'series';
   issues: readonly SessionConfigurationIssue[];
 }
 
@@ -164,11 +171,17 @@ export function validateSessionConfiguration(
   if (delivery !== undefined && !qualifiedActivation(delivery)) issue('invalid-activation','deliveryActivation');
   if (maintenance !== undefined && !qualifiedActivation(maintenance)) issue('invalid-activation','maintenanceActivation');
   const registry: unknown = configuration.providerRegistry;
+  let allSeriesRegistrants = false;
   if (registry !== undefined) {
     let locale: unknown;
     if (!isSessionRecord(registry)) locale = undefined;
     else { try { locale = registry.locale; } catch { locale = undefined; } }
     if (!canonicalLocale(locale)) issue('missing-setting','providerRegistry.locale');
+    let series: unknown;
+    try { series = isSessionRecord(registry) ? registry.allSeriesRegistrants : undefined; }
+    catch { issue('invalid-activation','providerRegistry.allSeriesRegistrants'); }
+    if (series !== undefined && typeof series !== 'boolean') issue('invalid-activation','providerRegistry.allSeriesRegistrants');
+    allSeriesRegistrants = series === true;
   }
   const resource: unknown = configuration.managementResource;
   if (resource !== undefined && (!isSessionRecord(resource) || typeof resource.enabled !== 'boolean')) {
@@ -178,7 +191,8 @@ export function validateSessionConfiguration(
   const deliveryQualified = qualifiedActivation(delivery);
   const maintenanceQualified = qualifiedActivation(maintenance);
   return {ok,deliveryEnabled:deliveryQualified && ok,maintenanceEnabled:(maintenanceQualified || deliveryQualified) && ok,
-    managementEnabled:isSessionRecord(resource) && resource.enabled === true && ok,issues};
+    managementEnabled:isSessionRecord(resource) && resource.enabled === true && ok,
+    ...(ok&&allSeriesRegistrants?{registryAudience:'series' as const}:{}),issues};
 }
 
 function canonicalLocale(value: unknown): boolean {

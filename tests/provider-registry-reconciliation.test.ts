@@ -10,13 +10,21 @@ import {MainProviderRegistrantCollector} from '../src/backend/main/collectProvid
 import {ZoomApiError} from '../src/backend/providers/zoom/ZoomHttp.js';
 import {createMainProviderRegistry,type ProviderRegistryDiagnostic,type ProviderRegistryDiagnosticObserver} from '../src/backend/main/registryReconciliation.js';
 import {createProviderRegistryRouting} from '../src/backend/main/registryRouting.js';
+import {providerRegistryPrivateAad} from '../src/backend/main/registryIdentity.js';
 import {ZoomPrivateCodec} from '../src/backend/providers/zoom/ZoomPrivateCodec.js';
 import {createExecutionBoundary} from '../src/backend/host/boundary.js';
 import {ctx,connectionId,fixture} from './fixtures/main-dsl.js';
 const instant=new Date('2026-11-12T00:00:00Z'),email='private.sweep@example.test',joinUrl='https://zoom.us/j/123?tk=synthetic-private';
 const policy={enabled:true,offsetsMinutes:[30],channels:['email'],reminderTemplate:{key:'session.reminder',version:'1'},changeTemplate:{key:'session.changed',version:'1'},notifyChanges:true,lateGraceMinutes:2,expiryMinutesAfterStart:15,staleData:'last-known' as const};
-async function setup(enabled=true){
- const f=fixture();f.raw.settings.approval_type=0;f.raw.settings.registration_type=2;const synced=await f.sync.reconcile(ctx,{connectionId,providerSessionId:f.raw.id}),sessionId=synced.sessionId,occurrenceId=f.ds.all(SessionOccurrence)[0].id;
+async function setup(enabled=true, earlierDates=0, laterDate=false){
+ const f=fixture();
+ if(earlierDates>0){
+  f.raw.occurrences.unshift(...Array.from({length:earlierDates},(_,index)=>({
+   occurrence_id:'earlier-'+(index+1),start_time:'2026-11-0'+(index+1)+'T01:00:00Z',duration:60,
+  })));
+ }
+ if(laterDate)f.raw.occurrences.push({occurrence_id:'later',start_time:'2026-12-08T01:00:00Z',duration:60});
+ f.raw.settings.approval_type=0;f.raw.settings.registration_type=2;const synced=await f.sync.reconcile(ctx,{connectionId,providerSessionId:f.raw.id}),sessionId=synced.sessionId,occurrenceId=f.ds.all(SessionOccurrence)[0].id;
  const settings=new MainReminderPolicyStore(f.binding,f.coordinator,async()=>{},()=>true);await settings.setSeries(ctx,{sessionId,expectedRevision:null,policy});await settings.setProviderAudience(ctx,{sessionId,expectedRevision:null,enabled});
  const ds=f.binding.dataset;ds.dataRoot=()=>f.binding.dataRoot;setShapeGraphs(ds,Object.fromEntries(sessionsModelShapes.map(shape=>[shape.shape.id,'https://test.example/data/graph/sessions'])));const boundary=createExecutionBoundary(f.binding,()=>true,()=>instant.getTime()),binding=boundary.binding;
  const codec=new ZoomPrivateCodec({activeKeyId:'test',readKey:()=>new Uint8Array(32).fill(7)}),ordinaryAuthorizePerson=vi.fn(async()=>{}),ordinaryPrivateValue=vi.fn(async()=>({kind:'email' as const,address:'ordinary@example.test'}));let routing!:ReturnType<typeof createProviderRegistryRouting>;const channels=new SimpleChannelRepository({binding,authorizePerson:(...args)=>{if(!routing)throw new Error('Routing unavailable');return routing.authorizePerson(...args);},privateValue:(...args)=>{if(!routing)throw new Error('Routing unavailable');return routing.privateValue(...args);}});const registerDestination=vi.fn(channels.registerDestination.bind(channels));routing=createProviderRegistryRouting({binding,registerDestination,ordinaryAuthorizePerson,ordinaryPrivateValue,locale:'en'});
@@ -24,6 +32,62 @@ async function setup(enabled=true){
  const authorizeOrganizer=vi.fn(async()=>{if(!allowed)throw new Error('Denied');});const options=(configured=true)=>({binding,codec,coordinator:f.coordinator,provider,routing,publisher:f.publisher,...(configured?{configuration:{locale:'en'}}:{}),managementEnabled:()=>allowed,authorizeOrganizer,now:()=>new Date(instant)});const make=(configured=true,onProviderRegistryDiagnostic?:ProviderRegistryDiagnosticObserver)=>createMainProviderRegistry({...options(configured),...(onProviderRegistryDiagnostic?{onProviderRegistryDiagnostic}:{})});
  return {f,boundary,codec,provider,routing,registerDestination,options,make,sessionId,occurrenceId,deny:()=>{allowed=false;},run:<T>(work:()=>Promise<T>)=>boundary.run(ctx,work),stop:async()=>{boundary.beginStop();await boundary.drain();boundary.release();}};
 }
+describe('series-wide reminder audience',()=>{
+ it('includes earlier and later registrations once per date and removes anyone no longer approved for the series',async()=>{
+  const s=await setup(true,6,true);
+  try{
+   const prior='early@example.test',shared='overlap@example.test',current='current@example.test',later='later@example.test';
+   const zoom=(token:string)=>'https://zoom.us/w/'+s.f.raw.id+'?tk='+token;
+   let removed=false;
+   s.provider.listRegistrants.mockImplementation(async(_ctx,ref)=>{
+    const entries=ref.providerOccurrenceId==='earlier-6'?
+     [...(removed?[]:[[prior,'earlier-only']]),[shared.toUpperCase(),'earlier-shared']]:
+     ref.providerOccurrenceId==='o1'?[[shared,'target-shared'],[current,'target-only']]:
+     ref.providerOccurrenceId==='later'?[[later,'later-only']]:[];
+    return {items:entries.map(([email,token])=>({ref:{...ref,providerRegistrantId:token!},email:email!,state:'approved',joinUrl:zoom(token!)}))};
+   });
+   const options=s.options(),service=createMainProviderRegistry({...options,configuration:{locale:'en',allSeriesRegistrants:true}});
+   const reconcile=()=>s.run(()=>service.reconcile(ctx,{sessionId:s.sessionId}));
+   expect(await reconcile()).toMatchObject({state:'synced',counts:{approved:8}});
+   expect(s.provider.listRegistrants.mock.calls.map(call=>call[1].providerOccurrenceId).sort()).toEqual([
+    ...Array.from({length:6},(_,index)=>'earlier-'+(index+1)),'later','o1',
+   ]);
+   const occurrenceIds=new Map(s.f.ds.all(SessionOccurrence).map(row=>[row.providerOccurrenceId,row.id]));
+   const records=s.f.ds.all(SessionProviderRegistrant);
+   expect(records).toHaveLength(8);
+   const opened=records.map(row=>[row.id,row.occurrence.id,s.codec.open<{email:string;joinUrl:string}>(row.encryptedRegistrant,
+    providerRegistryPrivateAad(ctx,{connectionId,providerAccountId:'acct',sessionId:s.sessionId,
+     occurrenceId:row.occurrence.id,providerRegistrantId:row.providerRegistrantId,personId:row.personId,aliasId:row.aliasId}))] as const);
+   const rosterFor=(date:string)=>Object.fromEntries(opened
+    .filter(([,id])=>id===occurrenceIds.get(date)).map(([,,row])=>[row.email,row.joinUrl]));
+   const common={
+    [prior]:zoom('earlier-only'),[current]:zoom('target-only'),[later]:zoom('later-only'),
+   };
+   expect(rosterFor('o1')).toEqual({...common,[shared]:zoom('target-shared')});
+   expect(rosterFor('later')).toEqual({...common,[shared]:zoom('earlier-shared')});
+   expect(JSON.stringify(records)).not.toContain(prior);
+   removed=true;
+   expect(await reconcile()).toMatchObject({state:'synced',counts:{approved:6}});
+   const activeIds=s.f.ds.all(SessionProviderRegistrant).filter(row=>row.present).map(row=>row.id);
+   expect(activeIds.sort()).toEqual(opened.filter(([,,row])=>row.email!==prior).map(([id])=>id).sort());
+  }finally{await s.stop();}
+ });
+
+ it('refuses a copied personal link across two registrants',async()=>{
+  const s=await setup(true,1);
+  try{
+   s.provider.listRegistrants.mockImplementation(async(_ctx,ref)=>({items:[{
+    ref:{...ref,providerRegistrantId:'registrant'},email:ref.providerOccurrenceId+'@example.test',
+    state:'approved',joinUrl:'https://zoom.us/j/'+s.f.raw.id+'?tk=same-link',
+   }]}));
+   const service=createMainProviderRegistry({...s.options(),configuration:{locale:'en',allSeriesRegistrants:true}});
+   const result=await s.run(()=>service.reconcile(ctx,{sessionId:s.sessionId}));
+   expect(result.state).not.toBe('synced');
+   expect(s.f.ds.all(SessionProviderRegistrant)).toHaveLength(0);
+  }finally{await s.stop();}
+ });
+});
+
 describe('actual organizer registry reconciliation pipeline',()=>{
  it('preserves the real provider receiver for its captured registrant method',async()=>{const s=await setup();try{const original=s.provider.listRegistrants;s.provider.listRegistrants=vi.fn(function(this:typeof s.provider,...args:Parameters<typeof original>){if(this!==s.provider)throw new Error('Synthetic receiver changed');return original(...args);});const result=await s.run(()=>s.make().reconcile(ctx,{sessionId:s.sessionId}));expect(result.state).toBe('synced');expect(s.f.ds.all(SessionProviderRegistrant)).toHaveLength(1);}finally{await s.stop();}});
  it('finishes coherent private rows, actual N metadata and health while exposing only safe diagnostic counts',async()=>{const s=await setup();try{const result=await s.run(()=>s.make().reconcile(ctx,{sessionId:s.sessionId}));expect(result).toMatchObject({state:'synced',counts:{present:1,approved:1,pending:0,rejected:0,missing:0}});expect(JSON.stringify(result)).not.toContain(email);expect(JSON.stringify(result)).not.toContain(joinUrl);const row=s.f.ds.all(SessionProviderRegistrant)[0],audience=s.f.ds.all(SessionReminderAudience)[0];expect(row.completedObservationRevision).toMatch(/^[a-f0-9]{64}$/);expect(audience).toMatchObject({health:'synced',enabled:true});expect(audience.coverageRevision).toMatch(/^[a-f0-9]{64}$/);expect(s.f.ds.all(NotificationDestination)).toHaveLength(1);expect(JSON.stringify(s.f.ds.all(NotificationDestination))).not.toContain(email);await expect(s.run(()=>s.routing.privateValue(ctx,s.f.ds.all(NotificationDestination)[0].privateDestinationReference))).rejects.toThrow();}finally{await s.stop();}});

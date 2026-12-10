@@ -7,6 +7,7 @@ import type {SessionProvider,ProviderSessionRef,ProviderSnapshot,ProviderOperati
 import type {ZoomSettingsV1} from './ZoomSettingsV1.js';
 import {ZoomHttp,ZoomApiError,ZoomTransportUncertain,record,text,items,identifier,instancePath,participantInstancePath} from './ZoomHttp.js';
 
+import {normalizeEmail} from '../../registration/values.js';
 import {validateZoomSettings} from './validateZoomSettings.js';
 
 export class ZoomObservedConflict extends Error {
@@ -179,6 +180,26 @@ export class ZoomConnector implements SessionProvider<ZoomSettingsV1,RuntimeCont
     return {ref:{...ref,providerRegistrantId:identifier(r.registrant_id??r.id)},email:text(r.email??fallbackEmail),state,
       ...(typeof r.join_url==='string'?{joinUrl:r.join_url}:{})};
   }
+  private async readOccurrenceRegistration(
+    ctx: RuntimeContext, ref: ProviderSessionRef, registrantId: string, expectedEmail: string,
+  ): Promise<ProviderRegistration> {
+    const email = normalizeEmail(expectedEmail);
+    const seen = new Set<string>();
+    let cursor: string | undefined;
+    // Zoom's single-registrant endpoint has no occurrence selector.
+    do {
+      const page = await this.listRegistrants(ctx, ref, cursor);
+      const match = page.items.find(item => item.ref.providerRegistrantId === registrantId);
+      if (match) {
+        if (normalizeEmail(match.email) !== email) throw new Error('Zoom registration email mismatch');
+        return match;
+      }
+      cursor = page.nextCursor;
+      if (cursor && seen.has(cursor)) throw new Error('Zoom registration cursor repeated');
+      if (cursor) seen.add(cursor);
+    } while (cursor);
+    throw new Error('Zoom registration not confirmed for the selected occurrence');
+  }
   async register(ctx:RuntimeContext,input:ProviderRegistrationInput):Promise<ProviderOperation<ProviderRegistration>> {
     if(input.scope==='occurrence'&&!input.ref.providerOccurrenceId)throw new TypeError('Registration requires the occurrence ID');
     let created=false;
@@ -191,6 +212,13 @@ export class ZoomConnector implements SessionProvider<ZoomSettingsV1,RuntimeCont
       const raw=record(received);
       // Read authoritative status; a 201 without status does not imply approval.
       const id=identifier(raw.registrant_id??raw.id);
+      if (input.scope === 'occurrence') {
+        const value = await this.readOccurrenceRegistration(ctx, input.ref, id, input.email);
+        if (value.state === 'approved' && !value.joinUrl && typeof raw.join_url === 'string') {
+          return { state: 'confirmed', value: { ...value, joinUrl: raw.join_url } };
+        }
+        return { state: 'confirmed', value };
+      }
       const current=record(await this.http.request(ctx,input.ref.connectionId,'/meetings/'+encodeURIComponent(input.ref.providerSessionId)+'/registrants/'+encodeURIComponent(id)));
       return {state:'confirmed',value:this.registration(input.ref,{...raw,...current},input.email)};
     }catch(error){if(created||error instanceof ZoomTransportUncertain)return {state:'uncertain',operationId:randomUUID()};throw error;}

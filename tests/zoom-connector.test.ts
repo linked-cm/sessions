@@ -82,6 +82,44 @@ describe('Zoom provider transport',()=>{
     const result=await h.connector.register(ctx,{ref,personId:'person-a',email:'selected@example.test',displayName:'First Last',scope:'series',idempotencyKey:'request-a'});
     expect(result).toMatchObject({state:'confirmed',value:{state:'pending',email:'selected@example.test',ref:{providerRegistrantId:'reg-a'}}});
   });
+  it('confirms a later-occurrence registration from its scoped roster, preserving the personal link', async () => {
+    const occurrence = { ...ref, providerOccurrenceId: 'later-date' };
+    const email = 'selected@example.test';
+    const link = 'https://zoom.example.test/j/synthetic?tk=personal&pwd=embedded';
+    const h = harness((url, init) => {
+      expect(url.pathname).toBe('/v2/meetings/' + ref.providerSessionId + '/registrants');
+      if (init.method === 'POST') {
+        expect(url.searchParams.get('occurrence_ids')).toBe('later-date');
+        return json({ registrant_id: 'reg-a', join_url: link }, 201);
+      }
+      expect(url.searchParams.get('occurrence_id')).toBe('later-date');
+      expect(url.searchParams.get('status')).toBe('approved');
+      return url.searchParams.has('next_page_token')
+        ? json({ registrants: [{ id: 'reg-a', email, status: 'approved', join_url: link }] })
+        : json({ registrants: [{ id: 'reg-sibling', email, status: 'approved' }], next_page_token: 'page-two' });
+    });
+    await expect(h.connector.register(ctx, {
+      ref: occurrence, personId: 'person-a', email, displayName: 'First Last',
+      scope: 'occurrence', idempotencyKey: 'request-a',
+    })).resolves.toEqual({
+      state: 'confirmed',
+      value: { ref: { ...occurrence, providerRegistrantId: 'reg-a' }, email, state: 'approved', joinUrl: link },
+    });
+    expect(h.fetcher.mock.calls.map(call => call[1]?.method)).toEqual(['POST', 'GET', 'GET']);
+  });
+
+  it('leaves the write uncertain when the scoped roster binds the returned ID to a different email', async () => {
+    const occurrence = { ...ref, providerOccurrenceId: 'later-date' };
+    const h = harness((_url, init) => init.method === 'POST'
+      ? json({ registrant_id: 'reg-a', join_url: 'https://zoom.example.test/j/private' }, 201)
+      : json({ registrants: [{ id: 'reg-a', email: 'other@example.test', status: 'approved' }] }));
+    await expect(h.connector.register(ctx, {
+      ref: occurrence, personId: 'person-a', email: 'selected@example.test',
+      displayName: 'First Last', scope: 'occurrence', idempotencyKey: 'request-a',
+    })).resolves.toMatchObject({ state: 'uncertain' });
+    expect(h.fetcher.mock.calls.map(call => call[1]?.method)).toEqual(['POST', 'GET']);
+  });
+
   it('registrant import paginates approved, pending and denied states without creating registrants',async()=>{
     const statuses:string[]=[];const h=harness((url,init)=>{
       expect(init.method).toBe('GET');const status=url.searchParams.get('status')!;statuses.push(status);

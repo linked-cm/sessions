@@ -78,7 +78,7 @@ export function createSessionRuntime(input:SessionRuntimeOptions){
       generatedAddresses:{ensure:wrap(input.registration.generatedAddresses.ensure.bind(input.registration.generatedAddresses))},
       audience:{authorize:wrap(input.registration.audience.authorize.bind(input.registration.audience))}},
     automation:{context,...(validation.maintenanceEnabled?{enabled:true as const}:{}),auditLoopMs:input.automation.auditLoopMs,onError:()=>reportMaintenance(),runAutomation},clock:now};
-  const services=configuredRegistry===undefined?createMainZoomServices({...serviceBase,registryRouting}):createMainZoomServices({...serviceBase,providerRegistry:{locale:configuredRegistry.locale},registryRouting});
+  const services=configuredRegistry===undefined?createMainZoomServices({...serviceBase,registryRouting}):createMainZoomServices({...serviceBase,providerRegistry:configuredRegistry,registryRouting});
   const history=new GraphDeliveryHistory(binding),receipts=new GraphDeliveryReceiptStore(binding);
   const authorize=wrap(input.authorizeNotification);
   const ledger=new SimpleReceiptLedger({scope:binding.scope,history,receipts,authorize});
@@ -113,7 +113,7 @@ export function createSessionRuntime(input:SessionRuntimeOptions){
     deliver:(ctx,request)=>{if(!registryExecution)throw new SessionHostAccessError();return registryExecution.deliver(ctx,request);},clock:now,
     afterObservation:async(ctx,record)=>{await ledger.reconcilePending(ctx,{kind:record.providerKind,accountId:record.providerAccountId});}});
   registryExecution=createProviderRegistryExecution({binding,coordinator:services.coordinator,codec:new ZoomPrivateCodec(keyring),ordinaryReader:reader,ordinarySource,dispatcher,router,routes,clock:now,parallelHandoffs:deliveryConcurrency>1,ownsCollection:services.providerRegistry.ownsCollection,
-    ...(configuredRegistry!==undefined?{configuration:{locale:configuredRegistry.locale}}:{}),...(input.reminders?.staleData?{staleData:input.reminders.staleData}:{})});
+    ...(configuredRegistry!==undefined?{configuration:configuredRegistry}:{}),...(input.reminders?.staleData?{staleData:input.reminders.staleData}:{})});
   source=new SessionReminderWorkSource({scope:binding.scope,reader:registryExecution.reader,history,coordinator:services.coordinator,
     previewHistoryEligibility:dispatcher.checkHistoryEligibility.bind(dispatcher),routes,clock:now});
   const boundSourceRead=source.read.bind(source);

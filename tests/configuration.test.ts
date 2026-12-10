@@ -26,6 +26,19 @@ function configuration(): SessionStartupConfiguration {
 }
 
 describe('explicit session startup configuration',()=>{
+  it('acknowledges a valid series-wide audience without changing delivery activation',()=>{
+    const config=configuration();
+    config.providerRegistry={locale:'en',allSeriesRegistrants:true};
+    expect(validateSessionConfiguration(config,runtime,secretNames)).toMatchObject({
+      ok:true,registryAudience:'series',deliveryEnabled:false,
+    });
+    expect(validateSessionConfiguration(config,runtime,new Set()).registryAudience).toBeUndefined();
+    Object.defineProperty(config.providerRegistry,'allSeriesRegistrants',{get(){throw new Error('private');}});
+    expect(validateSessionConfiguration(config,runtime,secretNames)).toMatchObject({
+      ok:false,issues:[{code:'invalid-activation',key:'providerRegistry.allSeriesRegistrants'}],
+    });
+  });
+
   it('missingSecret reports only the named reference, never a value or supplied object',()=>{
     const result=validateSessionConfiguration(configuration(),runtime,new Set(['ZOOM_WEBHOOK_SECRET','SESSION_CREDENTIAL_KEY']));
     expect(result).toEqual({ok:false,deliveryEnabled:false,maintenanceEnabled:false,managementEnabled:false,issues:[{code:'missing-secret',key:'ZOOM_CLIENT_SECRET'}]});

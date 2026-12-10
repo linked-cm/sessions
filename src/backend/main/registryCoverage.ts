@@ -35,7 +35,7 @@ export function deriveProviderRegistrationMode(snapshot:Pick<ProviderSnapshot,'s
 export type RegistryCoverageOccurrence={occurrenceId:string;providerOccurrenceId:string;cancelled:boolean};
 export type RegistryCoverageInput={
   connectionId:string;providerAccountId:string;sessionId:string;providerSessionId:string;
-  mode:ProviderRegistrationMode;occurrences:readonly RegistryCoverageOccurrence[];
+  mode:ProviderRegistrationMode;allSeriesRegistrants?:boolean;occurrences:readonly RegistryCoverageOccurrence[];
 };
 function refused():never {throw new Error('Registry coverage unavailable');}
 function opaque(value:unknown):string {
@@ -82,5 +82,6 @@ export function providerRegistryCoverageRevision(context:Pick<AuthorizedMainCont
   if(mode!=='zoom:scheduled:v1'&&mode!=='zoom:recurring:1:v1'&&mode!=='zoom:recurring:2:v1'&&mode!=='zoom:recurring:3:v1'&&mode!=='unsupported:v1')refused();
   tuples.sort((left,right)=>left.occurrenceId<right.occurrenceId?-1:left.occurrenceId>right.occurrenceId?1:left.providerOccurrenceId<right.providerOccurrenceId?-1:left.providerOccurrenceId>right.providerOccurrenceId?1:left.cancelled===right.cancelled?0:left.cancelled?1:-1);
   const canonical=['provider-registry-coverage:v1',opaque(organizationId),opaque(applicationId),opaque(environmentId),'main',opaque(connectionId),opaque(providerAccountId),opaque(sessionId),opaque(providerSessionId),mode,tuples.map(row=>[row.occurrenceId,row.providerOccurrenceId,row.cancelled])];
+  if(input.allSeriesRegistrants===true&&mode.startsWith('zoom:recurring:'))canonical.push('all-series-registrants:v1');
   return createHash('sha256').update(JSON.stringify(canonical)).digest('hex');
 }

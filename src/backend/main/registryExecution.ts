@@ -12,6 +12,7 @@ import {Session,SessionConnection,SessionOccurrence,SessionProviderRegistrant,Se
 import {MainSessionStore,digest,mainScope,sessionSchedulePath,type SessionSchedulePath,type MainSessionBinding,type SessionProcessCoordinator} from './context.js';
 import {openRegistryRefreshEvidence,sameProviderRosterWitness} from './registryRefreshEvidence.js';
 import {OccurrenceReminderStore} from './occurrenceReminders.js';
+import type {ProviderRegistryConfiguration} from '../configuration.js';
 import {providerRegistryCoverageRevision,readProviderRegistrationMode,type ProviderRegistrationMode} from './registryCoverage.js';
 import {providerRegistryCompletedObservationRevision,providerRegistryPrivateAad} from './registryIdentity.js';
 import {parseAcceptedPendingSnapshot} from './pendingSnapshot.js';
@@ -462,7 +463,7 @@ class RegistryExecutionData{
 }
 
 class RegistryReminderBatch{
-  constructor(private readonly data:RegistryExecutionData,private readonly binding:MainSessionBinding,private readonly owner:object,private readonly codec:ZoomPrivateCodec,private readonly reminders:OccurrenceReminderStore,private readonly ownsCollection?:((sessionId:string,epoch:string)=>boolean),private readonly configuration?:{locale:string},private readonly staleData?:GraphSessionReminderReaderOptions['staleData']){}
+  constructor(private readonly data:RegistryExecutionData,private readonly binding:MainSessionBinding,private readonly owner:object,private readonly codec:ZoomPrivateCodec,private readonly reminders:OccurrenceReminderStore,private readonly ownsCollection?:((sessionId:string,epoch:string)=>boolean),private readonly configuration?:ProviderRegistryConfiguration,private readonly staleData?:GraphSessionReminderReaderOptions['staleData']){}
   async read(context:AuthorizedMainContext,occurrenceIds?:readonly string[]):Promise<{selectedSessionIds:readonly string[];batch:ReminderBatch}>{
     try{
       const copied=copyCtx(context);
@@ -504,7 +505,7 @@ class RegistryReminderBatch{
         if(connection.id!==session.connectionId)unavailable();
         if(frame.schedulePath&&(frame.schedulePath[4]!==connection.id||frame.schedulePath[5]!==session.id))unavailable();
         let coverage:string;
-        try{coverage=providerRegistryCoverageRevision(context,{connectionId:session.connectionId,providerAccountId:connection.providerAccountId,sessionId:session.id,providerSessionId:session.providerSessionId,mode,occurrences:group.occurrences.map(occurrence=>({occurrenceId:occurrence.id,providerOccurrenceId:occurrence.providerOccurrenceId,cancelled:occurrence.state==='cancelled'}))});}
+        try{coverage=providerRegistryCoverageRevision(context,{connectionId:session.connectionId,providerAccountId:connection.providerAccountId,sessionId:session.id,providerSessionId:session.providerSessionId,mode,allSeriesRegistrants:this.configuration?.allSeriesRegistrants===true,occurrences:group.occurrences.map(occurrence=>({occurrenceId:occurrence.id,providerOccurrenceId:occurrence.providerOccurrenceId,cancelled:occurrence.state==='cancelled'}))});}
         catch{unavailable();}
         const checkpointState=group.checkpoint?.state??'unknown';
         const scheduleStale=checkpointState!=='synced';
@@ -708,7 +709,7 @@ export function createProviderRegistryExecution(options:{
   binding:MainSessionBinding;coordinator:SessionProcessCoordinator;codec:ZoomPrivateCodec;
   ordinaryReader:ReminderDomainReader;ordinarySource:Pick<SessionReminderWorkSource,'current'|'resolveDestination'|'preview'>;
   dispatcher:Pick<SimpleNotificationDispatcher,'dispatch'|'checkHistoryEligibility'>;router:Pick<SimpleChannelRouter,'deliver'>;
-  routes:SessionJoinRoutes;clock:()=>Date;parallelHandoffs?:boolean;ownsCollection?:(sessionId:string,epoch:string)=>boolean;configuration?:{locale:string};staleData?:GraphSessionReminderReaderOptions['staleData'];
+  routes:SessionJoinRoutes;clock:()=>Date;parallelHandoffs?:boolean;ownsCollection?:(sessionId:string,epoch:string)=>boolean;configuration?:ProviderRegistryConfiguration;staleData?:GraphSessionReminderReaderOptions['staleData'];
 }){
   if(typeof options.coordinator?.run!=='function'||typeof options.clock!=='function'||typeof options.ordinaryReader?.admit!=='function'||typeof options.ordinaryReader.read!=='function'||typeof options.ordinaryReader.saveObservation!=='function'||typeof options.ordinarySource?.current!=='function'||typeof options.ordinarySource.resolveDestination!=='function'||typeof options.ordinarySource.preview!=='function'||typeof options.dispatcher?.dispatch!=='function'||typeof options.dispatcher.checkHistoryEligibility!=='function'||typeof options.router?.deliver!=='function'||typeof options.routes?.baseUrl!=='string')unavailable();
   const binding=options.binding,coordinator=options.coordinator,codec=options.codec,parallelHandoffs=options.parallelHandoffs===true;
@@ -720,9 +721,9 @@ export function createProviderRegistryExecution(options:{
   const path=options.routes.pathForOccurrence?.bind(options.routes);
   const routes:SessionJoinRoutes=Object.freeze({baseUrl:options.routes.baseUrl,...(path?{pathForOccurrence:path}:{})});
   const clock=options.clock.bind(options);
-  const configuration=options.configuration===undefined?undefined:{locale:explicitLocale(options.configuration.locale)};
+  const configuration=options.configuration===undefined?undefined:{locale:explicitLocale(options.configuration.locale),allSeriesRegistrants:options.configuration.allSeriesRegistrants===true};
   const owner={};
-  const gate=new MainSessionStore(binding),data=new RegistryExecutionData(binding,owner),batch=new RegistryReminderBatch(data,binding,owner,codec,new OccurrenceReminderStore(binding,coordinator),options.ownsCollection,configuration,options.staleData);
+  const gate=new MainSessionStore(binding),data=new RegistryExecutionData(binding,owner),batch=new RegistryReminderBatch(data,binding,owner,codec,new OccurrenceReminderStore(binding,coordinator,configuration?.allSeriesRegistrants===true),options.ownsCollection,configuration,options.staleData);
   const active=():ExecutionFrame|undefined=>{const frame=executionFrames.getStore();return frame&&frame.owner===owner&&frame.active?frame:undefined;};
   const owned=async<T>(ctx:AuthorizedMainContext,purpose:ExecutionPurpose,work:()=>Promise<T>,schedulePath?:SessionSchedulePath):Promise<T>=>{
     const admitted=await gate.admit(ctx,'read');

@@ -13,6 +13,7 @@ import {MainRegistrationService,type MainRegistrationOptions} from './registrati
 import {MainZoomBackendTasks,MainZoomWebhook} from './tasks.js';
 import {OccurrenceReminderStore} from './occurrenceReminders.js';
 import {createMainProviderRegistry,ProviderRegistrySetupRequiredError,type ProviderRegistryDiagnosticObserver} from './registryReconciliation.js';
+import type {ProviderRegistryConfiguration} from '../configuration.js';
 import type {ProviderRegistryRouting} from './registryRouting.js';
 
 type MainZoomServicesBase={
@@ -26,7 +27,7 @@ type MainZoomServicesBase={
 };
 export type MainZoomServicesOptions=MainZoomServicesBase&(
   |{providerRegistry?:undefined;registryRouting?:Pick<ProviderRegistryRouting,'ensure'|'ensureWithRepairReservation'>}
-  |{providerRegistry:{locale:string};registryRouting:Pick<ProviderRegistryRouting,'ensure'|'ensureWithRepairReservation'>}
+  |{providerRegistry:ProviderRegistryConfiguration;registryRouting:Pick<ProviderRegistryRouting,'ensure'|'ensureWithRepairReservation'>}
 );
 /** Construction does no I/O and enables nothing. The host deliberately starts the returned tasks. */
 export function createMainZoomServices(options:MainZoomServicesOptions){
@@ -42,7 +43,7 @@ export function createMainZoomServices(options:MainZoomServicesOptions){
   if(options.providerRegistry!==undefined&&automation.enabled===true&&runAutomation===undefined)throw new ProviderRegistrySetupRequiredError();
   const authorizeRegistry=async(ctx:AuthorizedMainContext):Promise<void>=>{await options.authorizeOrganizer(ctx,'reconcileProviderRegistrants');};
   const registryBase={...(diagnostic?{onProviderRegistryDiagnostic:diagnostic}:{}),binding:options.binding,codec,coordinator,provider,publisher:options.publisher,managementEnabled:options.managementEnabled,authorizeOrganizer:authorizeRegistry,now,...(runAutomation?{automation:{context:automation.context,runAutomation}}:{}),};
-  const providerRegistry=options.providerRegistry===undefined?createMainProviderRegistry({...registryBase,...(options.registryRouting!==undefined?{routing:options.registryRouting}:{})}):createMainProviderRegistry({...registryBase,configuration:{locale:configuredLocale(options.providerRegistry)},routing:requiredRouting(options.registryRouting)});
+  const providerRegistry=options.providerRegistry===undefined?createMainProviderRegistry({...registryBase,...(options.registryRouting!==undefined?{routing:options.registryRouting}:{})}):createMainProviderRegistry({...registryBase,configuration:{locale:configuredLocale(options.providerRegistry),allSeriesRegistrants:options.providerRegistry.allSeriesRegistrants===true},routing:requiredRouting(options.registryRouting)});
   const sync=new MainSessionSyncService(options.binding,provider,coordinator,{auditMs:options.automation.auditLoopMs,publisher:options.publisher,now});
   const commands=new MainZoomCommandService(options.binding,provider,sync,codec,coordinator,{publisher:options.publisher,now});
   const repository=new MainGraphRegistrationRepository(options.binding,codec,coordinator,now);
@@ -54,7 +55,7 @@ export function createMainZoomServices(options:MainZoomServicesOptions){
     if(options.managementEnabled()!==true)throw new Error('Session management is disabled');
   },options.managementEnabled);
   const organizer=new MainSessionOrganizerService({binding:options.binding,coordinator,managementEnabled:options.managementEnabled,authorizeOrganizer:options.authorizeOrganizer,publisher:options.publisher,
-    provider,oauth,grants,commands,sync,worker:()=>({enabled:tasks.enabled,running:tasks.started}),preview:options.preview,reminderPolicies,providerRegistry,...(options.providerRegistry!==undefined?{occurrenceReminders:new OccurrenceReminderStore(options.binding,coordinator)}:{}),now});
+    provider,oauth,grants,commands,sync,worker:()=>({enabled:tasks.enabled,running:tasks.started}),preview:options.preview,reminderPolicies,providerRegistry,...(options.providerRegistry!==undefined?{occurrenceReminders:new OccurrenceReminderStore(options.binding,coordinator,options.providerRegistry.allSeriesRegistrants===true)}:{}),now});
   const webhook=new MainZoomWebhook(tasks,now);
   return {organizer,registration,grants,oauth,provider,sync,commands,tasks,webhook,coordinator,reminderPolicies,providerRegistry};
 }

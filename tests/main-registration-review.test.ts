@@ -13,10 +13,13 @@ it('late target, mapping and policy changes after awaited authorization block ac
  for(const change of ['none','cancelled','mapping','policy'] as const){
   const f=await registrationFixture(),sentinel=structuredClone(f.account);let calls=0;
   f.service.options.provider=f.provider;
-  f.provider.options.fetcher=async(_url,init)=>{
-   if(init?.method==='POST'){calls++;return Response.json({id:'r',email:'old@example.test',status:'approved',join_url:'https://zoom.example/private'},{status:201});}
-   if(new URL(String(_url)).pathname.endsWith('/registrants/r'))return Response.json({id:'r',email:'old@example.test',status:'approved',join_url:'https://zoom.example/private'});
-   return Response.json({registrants:[]});
+  f.provider.options.fetcher=async(input,init)=>{
+   const url=new URL(String(input));
+   const registrant={id:'r',email:'old@example.test',status:'approved',join_url:'https://zoom.example/private'};
+   if(init?.method==='POST'){calls++;return Response.json(registrant,{status:201});}
+   expect(url.pathname.endsWith('/registrants')).toBe(true);
+   const confirmed=calls===1&&url.searchParams.has('occurrence_id')&&url.searchParams.get('status')==='approved';
+   return Response.json({registrants:confirmed?[registrant]:[]});
   };
   let authorization=0;
   f.audience.authorize=async()=>{if(++authorization!==3)return;

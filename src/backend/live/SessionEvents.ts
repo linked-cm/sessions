@@ -26,7 +26,9 @@ export type SessionEventSubscription = SessionEventSubscriptionBase & (
       mode: 'collection';
       sessionIds?: never;
       /** Recheck CURRENT app/session authority and actual ownership of this event
-       * ID in the retained authenticated context, including runtime/resource bounds. */
+       * ID in the retained authenticated context, including runtime/resource bounds.
+       * Reject/false drops that one event; the stream stays open (`authorize` still
+       * guards the stream itself). */
       authorizeSession(context: AuthorizedMainContext, sessionId: string): Promise<boolean>;
     }
 );
@@ -139,7 +141,14 @@ export class SessionEvents implements SessionChangePublisher {
           if (!await check() || !active()) { close(); return; }
           if (!entry) return;
           const [key, event] = entry;
-          if (authorizeSession && !await verify(() => authorizeSession(context, event.id))) return;
+          if (authorizeSession) {
+            // One event this subscriber may not see is dropped, never a reason to end its stream:
+            // the stream's own authority is rechecked by `check()` on every pass.
+            let visible = false;
+            try { visible = await Promise.race([Promise.resolve().then(() => active() ? authorizeSession(context, event.id) : false), closedResult]) === true; } catch { /* Fail closed: not delivered. */ }
+            if (!active()) { close(); return; }
+            if (!visible) { if (pending.get(key) === event) pending.delete(key); continue; }
+          }
           // Every await adds a cancellation boundary, including successful authority.
           if (!active()) { close(); return; }
           if (pending.get(key) === event) pending.delete(key);

@@ -1,11 +1,18 @@
+import {setTimeout,clearTimeout} from 'node:timers';
 import {checkRegistrationMutationBoundary} from '../../registration/MutationBoundary.js';
 import type {RuntimeContext} from '@linked.cm/notifications';
+
+const missingMeetingErrors=new WeakSet<ZoomApiError>();
 
 export class ZoomApiError extends Error {
   constructor(readonly status:number,readonly code:string,readonly retryAfter?:string) {
     // Never echo provider response bodies, request URLs, tokens or personal links.
     super('Zoom API request failed');this.name='ZoomApiError';
+    if(status===404&&code==='meeting-not-found')missingMeetingErrors.add(this);
   }
+}
+export function isMissingZoomMeeting(error:unknown):error is ZoomApiError {
+  return missingMeetingErrors.has(error as ZoomApiError);
 }
 export class ZoomTransportUncertain extends Error {
   constructor(){super('Zoom operation outcome requires reconciliation');this.name='ZoomTransportUncertain';}
@@ -52,6 +59,33 @@ export function participantInstancePath(uuid:string):string {
   return uuid.includes('/')?encodeURIComponent(encoded):encoded;
 }
 
+/** Zoom may omit or stall an error body. Classification must not block the next audit. */
+async function reportsMissingMeeting(response:Response):Promise<boolean>{
+  if(!response.body)return false;
+  const reader=response.body.getReader();
+  const decoder=new TextDecoder();
+  let timeout:ReturnType<typeof setTimeout>|undefined;
+  const deadline=new Promise<undefined>(resolve=>{timeout=setTimeout(()=>resolve(undefined),1000);});
+  let body='',bytes=0;
+  try{
+    while(true){
+      const chunk=await Promise.race([reader.read(),deadline]);
+      if(!chunk)return false;
+      if(chunk.done){
+        const error:unknown=JSON.parse(body+decoder.decode());
+        return !!error&&typeof error==='object'&&Reflect.get(error,'code')===3001;
+      }
+      bytes+=chunk.value.byteLength;
+      if(bytes>8192)return false;
+      body+=decoder.decode(chunk.value,{stream:true});
+    }
+  }catch{return false;}
+  finally{
+    clearTimeout(timeout);
+    void reader.cancel().catch(()=>undefined);
+  }
+}
+
 export class ZoomHttp {
   constructor(readonly access:ZoomAccess,readonly fetcher:typeof fetch=globalThis.fetch,
     readonly beforeWrite?:(ctx:RuntimeContext,connectionId:string)=>Promise<void>){}
@@ -72,7 +106,11 @@ export class ZoomHttp {
     // No automatic writes/retries: 5xx could have committed before failing.
     if(!response.ok) {
       if(method!=='GET' && response.status>=500)throw new ZoomTransportUncertain();
-      throw new ZoomApiError(response.status,response.status===401?'grant-disconnected':'provider-error',response.headers.get('retry-after')??undefined);
+      let code=response.status===401?'grant-disconnected':'provider-error';
+      if(method==='GET'&&response.status===404&&/^\/meetings\/[^/?]+(?:\?show_previous_occurrences=true)?$/u.test(path)&&await reportsMissingMeeting(response)){
+        code='meeting-not-found';
+      }
+      throw new ZoomApiError(response.status,code,response.headers.get('retry-after')??undefined);
     }
     if(response.status===204)return undefined;
     let result:unknown;

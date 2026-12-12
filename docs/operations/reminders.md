@@ -35,6 +35,14 @@ A restarted runtime requires a new verified refresh before using an interrupted
 refresh state. Initial projection, coverage changes and repairs require verified
 series coverage.
 
+When Zoom reports that a previously synced meeting does not exist, the
+checkpoint holds reminder delivery for that series, including policies that
+normally allow the last known schedule. Other series keep their own eligibility.
+The organizer can still see the last recorded dates. A fresh complete Zoom
+sync restores the schedule. Provider-registry delivery then waits for a fresh
+roster before reusing personal join links. Ordinary provider outages still follow
+the series policy.
+
 An authorized organizer can read the occurrence status with
 `getOccurrenceReminders` and use `setOccurrenceRemindersPaused` with the
 returned generation. A stale generation produces a conflict. Reload the status

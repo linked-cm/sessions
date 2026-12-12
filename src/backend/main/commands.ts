@@ -4,7 +4,7 @@ import type {AuthorizedMainContext,SessionOperationStatus,SessionChangePublisher
 import type {ProviderSessionRef,ProviderSnapshot,SessionDraft,SessionEdit,EditScope,SessionProvider} from '../../contracts/provider.js';
 import type {ZoomSettingsV1} from '../../contracts/zoom.js';
 import {SessionCommandResult} from '../../shapes/models.js';
-import {ZoomApiError} from '../providers/zoom/ZoomHttp.js';
+import {ZoomApiError,isMissingZoomMeeting} from '../providers/zoom/ZoomHttp.js';
 import {validateZoomSettings} from '../providers/zoom/validateZoomSettings.js';
 import {ZoomObservedConflict} from '../providers/zoom/ZoomConnector.js';
 import type {RegistrationPrivateCodec} from '../registration/types.js';
@@ -53,7 +53,7 @@ const canonical=(value:unknown):string=>{
 export class MainZoomCommandService extends MainSessionStore {
   private readonly observed=new Map<string,CommandEnvelope>();
   readonly now:()=>Date;
-  constructor(binding:MainSessionBinding,readonly provider:SessionProvider<ZoomSettingsV1>,readonly sync:Pick<MainSessionSyncService,'reconcile'|'applyCancellation'>,
+  constructor(binding:MainSessionBinding,readonly provider:SessionProvider<ZoomSettingsV1>,readonly sync:Pick<MainSessionSyncService,'reconcile'|'applyCancellation'>&Partial<Pick<MainSessionSyncService,'recordMissingMeeting'>>,
     readonly codec:RegistrationPrivateCodec,readonly coordinator:SessionProcessCoordinator,readonly options:MainCommandOptions){super(binding);this.now=options.now??(()=>new Date());}
   private async read(ctx:AuthorizedMainContext,operationId:string,requestedActor=ctx.actorId):Promise<CommandEnvelope|null>{
     if(requestedActor!==ctx.actorId&&ctx.actorId!==this.binding.automationActorId)throw new Error('Command recovery access denied');
@@ -112,6 +112,9 @@ export class MainZoomCommandService extends MainSessionStore {
         result=command.kind==='create'?await this.provider.create(ctx,command.draft):command.kind==='update'?
           await this.dispatchEdit(ctx,command,projectedRevisionScope):await this.provider.cancel(ctx,command.ref,command.scope);
       }catch(error){
+        if(command.kind!=='create'&&isMissingZoomMeeting(error)){
+          await this.sync.recordMissingMeeting?.(ctx,{connectionId:command.ref.connectionId,providerSessionId:command.ref.providerSessionId},error);
+        }
         envelope.status=error instanceof ZoomObservedConflict?{...envelope.status,state:'failed',code:'conflict'}:
           error instanceof ZoomApiError&&error.status>=400&&error.status<500?{...envelope.status,state:'failed',code:error.status===401?'provider-disconnected':error.status===403?'access-denied':error.status===429?'uncertain-operation':'invalid-input'}:
           {...envelope.status,state:'uncertain',reason:'provider-outcome-unknown'};

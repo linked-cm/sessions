@@ -218,14 +218,22 @@ it('collection never receives foreign app hints and refuses a same-app hint whos
  expect(input.authorizeSession).not.toHaveBeenCalled();
  await events.publish(context,change);expect((await reader.read()).done).toBe(false);
  input.authorizeSession.mockImplementation(async(_ctx,id)=>id!=='foreign-resource');
- await events.publish(context,{...change,id:'foreign-resource'});expect((await reader.read()).done).toBe(true);
- events.dispose();expect(vi.getTimerCount()).toBe(0);
+ // The foreign hint is dropped, not delivered, and the stream stays open for the next visible one.
+ await events.publish(context,{...change,id:'foreign-resource'});await events.publish(context,{...change,id:'own-next'});
+ expect(new TextDecoder().decode((await reader.read()).value)).toBe(frame({...change,id:'own-next'}));
+ events.dispose();expect((await reader.read()).done).toBe(true);expect(vi.getTimerCount()).toBe(0);
 });
 it('collection rechecks current ownership/authority for every event and does not retain grants across events',async()=>{
  const events=hub(),input=collection(),response=await events.subscribe(input),reader=response.body!.getReader();
  await events.publish(context,change);expect((await reader.read()).done).toBe(false);
- input.authorizeSession.mockResolvedValue(false);await events.publish(context,change);
- expect(input.authorizeSession).toHaveBeenCalledTimes(2);expect((await reader.read()).done).toBe(true);
+ input.authorizeSession.mockResolvedValueOnce(false);await events.publish(context,change);
+ expect(input.authorizeSession).toHaveBeenCalledTimes(2);
+ // Not retained: the refused event is dropped; the next one is checked afresh and delivered.
+ await events.publish(context,{...change,id:'later'});expect(input.authorizeSession).toHaveBeenCalledTimes(3);
+ expect(new TextDecoder().decode((await reader.read()).value)).toBe(frame({...change,id:'later'}));
+ // Losing the stream's own authority still closes it.
+ input.authorize.mockResolvedValue(false);await events.publish(context,{...change,id:'after-revocation'});
+ expect((await reader.read()).done).toBe(true);
  const peer=await events.subscribe(collection());await events.publish(context,change);expect((await peer.body!.getReader().read()).done).toBe(false);events.dispose();
 });
 it('exact-ID selection remains exact while a collection learns a new ID',async()=>{
@@ -280,4 +288,18 @@ it('collection idle app-authority revocation closes without an event while an au
  input.authorize.mockResolvedValue(false);await vi.advanceTimersByTimeAsync(100);
  expect((await revoked.body!.getReader().read()).done).toBe(true);expect(input.authorizeSession).not.toHaveBeenCalled();
  await events.publish(context,change);expect((await peer.body!.getReader().read()).done).toBe(false);events.dispose();expect(vi.getTimerCount()).toBe(0);
+});
+
+it('review S1: an event a collection subscriber may not see is skipped; its stream stays open',async()=>{
+ const events=hub(),input=collection(),response=await events.subscribe(input),reader=response.body!.getReader();
+ await events.publish(context,{...change,id:'visible-1'});
+ expect(new TextDecoder().decode((await reader.read()).value)).toBe(frame({...change,id:'visible-1'}));
+ for(const answer of [async()=>false,async()=>{throw new Error('unknown id');}]){
+  input.authorizeSession.mockImplementationOnce(answer as any);
+  await events.publish(context,{...change,id:'other-organizers-command'});
+ }
+ // Positive control: the next visible event still arrives on the same stream.
+ await events.publish(context,{...change,id:'visible-2'});
+ expect(new TextDecoder().decode((await reader.read()).value)).toBe(frame({...change,id:'visible-2'}));
+ events.dispose();expect((await reader.read()).done).toBe(true);expect(vi.getTimerCount()).toBe(0);
 });

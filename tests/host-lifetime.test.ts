@@ -12,12 +12,21 @@ describe('retained stream and execution lifetime (unit ports)',()=>{
     expect(new TextDecoder().decode((await read).value)).toContain('new-session');expect(f.resource.mock.calls.some(([resources])=>resources.some(value=>(value as {kind:string;id?:string}).kind==='session'&&(value as {id?:string}).id==='new-session'))).toBe(true);
     await reader.cancel();expect(f.close).toHaveBeenCalledOnce();await runtime.stop();expect(f.close).toHaveBeenCalledOnce();expect(vi.getTimerCount()).toBe(0);
   });
-  it.each(['ownership','idle-revocation','expiry','replacement','abort'] as const)('%s closes retained collection without disclosing an event; canonical stream emits',async change=>{
+  it('a foreign event is not disclosed and does not close the retained collection; the next owned event arrives',async()=>{
+    vi.useFakeTimers();const f=hostFixture(),runtime=f.make(),handler=createSessionHttpHandler(runtime);
+    const response=await handler(f.request('events',{mode:'collection'})),reader=response.body!.getReader();
+    const good=reader.read();await runtime.components.events.publish(ctx,{type:'session-updated',id:'owned'});expect((await good).done).toBe(false);
+    f.resource.mockImplementation(async resources=>{if(resources.some(value=>(value as {id?:string}).id==='foreign'))throw Error('not owned');});
+    const next=reader.read();await runtime.components.events.publish(ctx,{type:'session-updated',id:'foreign'});
+    await runtime.components.events.publish(ctx,{type:'session-updated',id:'owned-again'});
+    const text=new TextDecoder().decode((await next).value);expect(text).toContain('owned-again');expect(text).not.toContain('foreign');
+    await reader.cancel();await runtime.stop();expect(vi.getTimerCount()).toBe(0);
+  });
+  it.each(['idle-revocation','expiry','replacement','abort'] as const)('%s closes retained collection without disclosing an event; canonical stream emits',async change=>{
     vi.useFakeTimers();const f=hostFixture(),runtime=f.make(),handler=createSessionHttpHandler(runtime),abort=new AbortController();
     const initial=f.request('events',{mode:'collection'}),request=new Request(initial,{signal:abort.signal});
     const response=await handler(request),reader=response.body!.getReader();const good=reader.read();await runtime.components.events.publish(ctx,{type:'session-updated',id:'owned'});expect((await good).done).toBe(false);
     const ended=reader.read();
-    if(change==='ownership'){f.resource.mockImplementation(async resources=>{if(resources.some(value=>(value as {id?:string}).id==='foreign'))throw Error('not owned');});await runtime.components.events.publish(ctx,{type:'session-updated',id:'foreign'});}
     if(change==='idle-revocation'){f.resource.mockRejectedValue(Error('revoked'));await vi.advanceTimersByTimeAsync(1001);}
     if(change==='expiry')await vi.advanceTimersByTimeAsync(30001);
     if(change==='replacement'){f.current.mockReturnValue(false);await vi.advanceTimersByTimeAsync(1001);}

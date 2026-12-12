@@ -97,6 +97,12 @@ settings remain managed in Zoom; omitting settings on an edit preserves them.
 Commands for individual occurrences keep their operation target but reconcile the
 current full series after confirmation. Current app grants and provider account
 binding are checked again after credentials load and immediately before mutation.
+Organizer occurrence edits compare the displayed revision against the current
+series snapshot before changing the selected Zoom occurrence. Direct provider
+callers can continue to use the revision from an occurrence-specific read. A
+one-off organizer edit updates the meeting itself and keeps the projected local
+occurrence ID after Zoom confirms it is a scheduled one-off. A recurring response
+with missing dates cannot widen an occurrence edit to the whole series.
 Registration target/policy authorization is refreshed after waits; identical
 concurrent confirmation retries return the same persisted operation result.
 

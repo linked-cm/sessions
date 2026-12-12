@@ -65,6 +65,72 @@ describe('Zoom provider transport',()=>{
       common:{startUtc:'2026-11-01T06:30:00.000Z',endUtc:'2026-11-01T07:30:00Z'}});
     expect(result).toMatchObject({state:'confirmed',value:{common:{startUtc:'2026-11-01T06:30:00.000Z',endUtc:'2026-11-01T07:30:00.000Z'}}});
   });
+  it('matches the organizer revision against the series and writes only the selected occurrence',async()=>{
+    const a={occurrence_id:'occ-a',start_time:'2026-11-01T05:30:00Z',duration:60,status:'available'};
+    const b={occurrence_id:'occ-b',start_time:'2026-11-08T06:30:00Z',duration:60,status:'available'};
+    const moved='2026-11-02T06:30:00Z';
+    let occurrences=[a,b];
+    const h=harness((url,init)=>{
+      const selected=url.searchParams.get('occurrence_id');
+      if(init.method==='PATCH'){
+        expect(selected).toBe(a.occurrence_id);
+        const {start_time}=JSON.parse(String(init.body));
+        expect([a.start_time,moved]).toContain(start_time);
+        occurrences=[{...a,start_time},b];
+        return new Response(null,{status:204});
+      }
+      const target=occurrences.find(row=>row.occurrence_id===selected);
+      return json(meeting({type:8,occurrences,...(target?{start_time:target.start_time}:{})}));
+    });
+    const revision=(await h.connector.read(ctx,ref)).revision;
+    const target={...ref,providerOccurrenceId:a.occurrence_id};
+    const edit={scope:'occurrence',expectedRevisionScope:'series',expectedRevision:revision,common:{startUtc:moved}} as const;
+
+    // Even a current revision is insufficient if the target is not in the scoped series.
+    await expect(h.connector.update(ctx,{...target,providerOccurrenceId:'other-series'},edit)).rejects.toBeInstanceOf(ZoomObservedConflict);
+    occurrences=[{...a,status:'deleted'},b];
+    const cancelledRevision=(await h.connector.read(ctx,ref)).revision;
+    await expect(h.connector.update(ctx,target,{...edit,expectedRevision:cancelledRevision})).rejects.toBeInstanceOf(ZoomObservedConflict);
+    await expect(h.connector.update(ctx,target,edit)).rejects.toBeInstanceOf(ZoomObservedConflict);
+    expect(h.fetcher.mock.calls.filter(call=>call[1]?.method==='PATCH')).toHaveLength(0);
+
+    occurrences=[a,b];
+    const changed=await h.connector.update(ctx,target,edit);
+    expect(changed).toMatchObject({state:'confirmed',value:{common:{startUtc:'2026-11-02T06:30:00.000Z'}}});
+    expect(occurrences[1]).toEqual(b);
+    await expect(h.connector.update(ctx,target,edit)).rejects.toBeInstanceOf(ZoomObservedConflict);
+    expect(h.fetcher.mock.calls.filter(call=>call[1]?.method==='PATCH')).toHaveLength(1);
+    const current=(await h.connector.read(ctx,ref)).revision;
+    const movedEarlier=await h.connector.update(ctx,target,{...edit,expectedRevision:current,common:{startUtc:a.start_time}});
+    expect(movedEarlier).toMatchObject({state:'confirmed',value:{common:{startUtc:'2026-11-01T05:30:00.000Z'}}});
+    expect(occurrences).toEqual([a,b]);
+    expect(h.fetcher.mock.calls.filter(call=>call[1]?.method==='PATCH')).toHaveLength(2);
+  });
+  it('normalizes the projected single ID only for a current one-off',async()=>{
+    let zoom=meeting();
+    const h=harness((url,init)=>{
+      expect(url.searchParams.has('occurrence_id')).toBe(false);
+      if(init.method==='PATCH'){
+        zoom={...zoom,...JSON.parse(String(init.body))};
+        return new Response(null,{status:204});
+      }
+      return json(zoom);
+    });
+    const localOccurrence={...ref,providerOccurrenceId:'single'};
+    const edit={scope:'occurrence',expectedRevisionScope:'series',common:{title:'Renamed'}} as const;
+    for(const restricted of [meeting({type:8,occurrences:[]}),meeting({type:2,status:'deleted'})]){
+      zoom=restricted;
+      const current=await h.connector.read(ctx,ref);
+      await expect(h.connector.update(ctx,localOccurrence,{...edit,expectedRevision:current.revision})).rejects.toBeInstanceOf(ZoomObservedConflict);
+    }
+    expect(h.fetcher.mock.calls.filter(call=>call[1]?.method==='PATCH')).toHaveLength(0);
+    zoom=meeting();
+    const current=await h.connector.read(ctx,ref);
+    expect(await h.connector.update(ctx,localOccurrence,{...edit,expectedRevision:current.revision})).toMatchObject({
+      state:'confirmed',value:{common:{title:'Renamed'}},
+    });
+    expect(h.fetcher.mock.calls.filter(call=>call[1]?.method==='PATCH')).toHaveLength(1);
+  });
   it('lostCreate is uncertain with one POST and never automatically retries',async()=>{
     const h=harness(()=>{throw new Error('synthetic response lost after commit');});
     const result=await h.connector.create(ctx,{connectionId:ref.connectionId,

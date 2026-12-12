@@ -17,6 +17,8 @@ export interface SessionDraft<Settings> {
 }
 export interface SessionEdit<Settings> {
   scope: EditScope; expectedRevision: string;
+  /** An occurrence edit can use the revision of the series snapshot that supplied it. */
+  expectedRevisionScope?: 'series';
   common: Partial<CommonSessionData>; providerSettings?: Partial<Settings>;
 }
 export interface ProviderSessionSummary {

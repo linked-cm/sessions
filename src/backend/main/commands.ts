@@ -86,7 +86,7 @@ export class MainZoomCommandService extends MainSessionStore {
     if(!connection||connection.health==='disconnected')throw new ZoomApiError(409,'grant-disconnected');
     return envelope.status.state==='processing'?{...envelope.status,state:'uncertain',reason:'provider-outcome-unknown'}:structuredClone(envelope.status);
   }
-  async execute(context:AuthorizedMainContext,operationId:string,input:MainZoomCommand):Promise<SessionOperationStatus>{
+  async execute(context:AuthorizedMainContext,operationId:string,input:MainZoomCommand,projectedRevisionScope?:'series'):Promise<SessionOperationStatus>{
     const command=snapshotZoomInput(input),ctx=await this.admit(context,'write');identifier(operationId);
     if(command.kind==='create')validateZoomSettings(command.draft.providerSettings,true,true);
     else if(command.kind==='update'&&command.edit.providerSettings!==undefined)validateZoomSettings(command.edit.providerSettings,true);
@@ -110,7 +110,7 @@ export class MainZoomCommandService extends MainSessionStore {
       try{
         await this.admit(ctx,'write');
         result=command.kind==='create'?await this.provider.create(ctx,command.draft):command.kind==='update'?
-          await this.provider.update(ctx,command.ref,command.edit):await this.provider.cancel(ctx,command.ref,command.scope);
+          await this.dispatchEdit(ctx,command,projectedRevisionScope):await this.provider.cancel(ctx,command.ref,command.scope);
       }catch(error){
         envelope.status=error instanceof ZoomObservedConflict?{...envelope.status,state:'failed',code:'conflict'}:
           error instanceof ZoomApiError&&error.status>=400&&error.status<500?{...envelope.status,state:'failed',code:error.status===401?'provider-disconnected':error.status===403?'access-denied':error.status===429?'uncertain-operation':'invalid-input'}:
@@ -126,6 +126,11 @@ export class MainZoomCommandService extends MainSessionStore {
       this.observed.set(key,structuredClone(envelope));
       return this.project(ctx,envelope,key);
     }));
+  }
+  private dispatchEdit(ctx:AuthorizedMainContext,{ref,edit}:Extract<MainZoomCommand,{kind:'update'}>,projectedRevisionScope?:'series'){
+    if(edit.scope!=='occurrence'||projectedRevisionScope!=='series')return this.provider.update(ctx,ref,edit);
+    // Normalize only the provider dispatch, so retrying a stored command keeps its original identity.
+    return this.provider.update(ctx,ref,{...edit,expectedRevisionScope:'series'});
   }
   private async project(ctx:AuthorizedMainContext,envelope:CommandEnvelope,key:string):Promise<SessionOperationStatus>{
     if(!envelope.snapshot)throw new Error('Confirmed provider snapshot missing');

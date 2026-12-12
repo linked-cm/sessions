@@ -123,17 +123,25 @@ export class ZoomConnector implements SessionProvider<ZoomSettingsV1,RuntimeCont
   }
   async update(ctx:RuntimeContext,ref:ProviderSessionRef,edit:SessionEdit<ZoomSettingsV1>):Promise<ProviderOperation<ProviderSnapshot>> {
     if(edit.scope==='occurrence'&&!ref.providerOccurrenceId)throw new TypeError('Occurrence edit requires the provider occurrence ID');
-    const target=edit.scope==='series'?{connectionId:ref.connectionId,providerSessionId:ref.providerSessionId}:ref;
-    const before=await this.read(ctx,target);
+    if(edit.expectedRevisionScope!==undefined&&edit.expectedRevisionScope!=='series')throw new TypeError('Invalid expected revision scope');
+    const series:ProviderSessionRef={connectionId:ref.connectionId,providerSessionId:ref.providerSessionId};
+    const seriesRevisionForOccurrence=edit.scope==='occurrence'&&edit.expectedRevisionScope==='series';
+    const before=await this.read(ctx,edit.scope==='series'||seriesRevisionForOccurrence?series:ref);
     if(before.revision!==edit.expectedRevision)throw new ZoomObservedConflict(before.revision);
+    // A projection without dates also uses "single" for an incomplete recurring response.
+    const oneOff=seriesRevisionForOccurrence&&ref.providerOccurrenceId==='single'&&
+      Number(before.settings.meetingType)===2&&!before.occurrences.length&&!before.cancelled;
+    if(seriesRevisionForOccurrence&&!oneOff&&(before.cancelled||!before.occurrences.some(occurrence=>
+      occurrence.providerOccurrenceId===ref.providerOccurrenceId&&!occurrence.cancelled)))throw new ZoomObservedConflict(before.revision);
+    const target=edit.scope==='series'||oneOff?series:ref;
     const body=writeFields(edit.common,edit.providerSettings);
-    if(edit.scope==='occurrence'&&(body.topic!==undefined||body.recurrence!==undefined||body.type!==undefined)) {
+    if(target.providerOccurrenceId&&(body.topic!==undefined||body.recurrence!==undefined||body.type!==undefined)) {
       throw new TypeError('Zoom occurrence edit does not support series title or recurrence changes');
     }
     let updated=false;
     try {
       await this.http.request(ctx,ref.connectionId,query('/meetings/'+encodeURIComponent(ref.providerSessionId),{
-        occurrence_id:edit.scope==='occurrence'?ref.providerOccurrenceId:undefined,
+        occurrence_id:target.providerOccurrenceId,
       }),'PATCH',body);
       updated=true;
       const raw=record(await this.http.request(ctx,target.connectionId,query('/meetings/'+encodeURIComponent(target.providerSessionId),{

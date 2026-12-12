@@ -166,7 +166,7 @@ export class MainSessionOrganizerService extends MainSessionStore implements Ses
     await this.organizer(ctx,'updateSettings');
     const result=await this.options.commands.execute(ctx,identifier(copy.operationId),{kind:'update',ref:{connectionId:session.connection.id,providerSessionId:session.providerSessionId,
       ...(copy.scope==='occurrence'?{providerOccurrenceId:occurrence.providerOccurrenceId}:{})},edit:{scope:copy.scope,expectedRevision:identifier(copy.expectedRevision),
-      common:common(copy.common??{}),...(copy.providerSettings?{providerSettings:settings(copy.providerSettings)}:{})}});
+      common:common(copy.common??{}),...(copy.providerSettings?{providerSettings:settings(copy.providerSettings)}:{})}},'series');
     return safeOperationStatus(ctx,copy.operationId,result);
   }
   async commandStatus(context:AuthorizedMainContext,input:Parameters<SessionOrganizerAPI['commandStatus']>[1]){

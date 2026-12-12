@@ -97,12 +97,20 @@ describe('S1a retained organizer business boundaries',()=>{
     f.sync.reconcile.mockResolvedValueOnce({state:'synced',sessionId:'session-a',revision:'r1',privateProvider:secret} as never);
     const result=await f.service.importSession(ctx,{operationId:'op-a',connectionId:'conn-a',providerSessionId:'123'});
     expect(result).toEqual(status);expect(JSON.stringify(result)).not.toContain(secret);
-    selectRows(SessionOccurrence,()=>[{id:'occ-a',session:{id:'session-a'},providerOccurrenceId:'provider-occ'}]);
+    let providerOccurrenceId='provider-occ';
+    selectRows(SessionOccurrence,()=>[{id:'occ-a',session:{id:'session-a'},providerOccurrenceId}]);
     selectRows(Session,()=>[{id:'session-a',connection:{id:'conn-a'},providerSessionId:'123'}]);
     for(const scope of ['occurrence','series'] as const){
       await f.service.updateSettings(ctx,{operationId:'op-a',occurrenceId:'occ-a',expectedRevision:'r1',scope,common:{title:'Updated'}});
-      expect(f.commands.execute).toHaveBeenLastCalledWith(ctx,'op-a',{kind:'update',ref:{connectionId:'conn-a',providerSessionId:'123',...(scope==='occurrence'?{providerOccurrenceId:'provider-occ'}:{})},edit:{scope,expectedRevision:'r1',common:{title:'Updated'}}});
+      expect(f.commands.execute).toHaveBeenLastCalledWith(ctx,'op-a',{kind:'update',ref:{connectionId:'conn-a',providerSessionId:'123',...(scope==='occurrence'?{providerOccurrenceId:'provider-occ'}:{})},edit:{scope,expectedRevision:'r1',common:{title:'Updated'}}},'series');
     }
+    providerOccurrenceId='single';
+    f.commands.execute.mockResolvedValueOnce({...status,operationId:'op-single',raw:{token:secret}});
+    await f.service.updateSettings(ctx,{operationId:'op-single',occurrenceId:'occ-a',expectedRevision:'r1',scope:'occurrence',common:{title:'Updated'}});
+    expect(f.commands.execute).toHaveBeenLastCalledWith(ctx,'op-single',{
+      kind:'update',ref:{connectionId:'conn-a',providerSessionId:'123',providerOccurrenceId:'single'},
+      edit:{scope:'occurrence',expectedRevision:'r1',common:{title:'Updated'}},
+    },'series');
     expect(f.provider.update).not.toHaveBeenCalled();
   });
   it('missing, foreign-provider and ungranted connections refuse effects with a granted positive control',async()=>{

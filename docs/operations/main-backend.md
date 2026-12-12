@@ -58,7 +58,10 @@ confirmed local outcome remains uncertain. Unknown creates require provider/oper
 evidence and are never guessed from a title/email or blindly retried.
 
 An ambiguous old/new occurrence-ID change retains existing local IDs/history and
-returns mapping-review. Explicit reviewed mapping repair is available. Successful
+returns mapping-review. Reminders and change notices for that series stay on hold
+until mapping review is complete, including when its reminder policy normally
+permits last-known data during a provider outage. Explicit reviewed mapping repair
+is available. Successful
 awaited domain writes publish only identifier hints; failed writes publish nothing.
 Publication failure does not undo committed records, so reconnect/focus refetch is
 required in S4. SSE itself is not implemented by this phase.

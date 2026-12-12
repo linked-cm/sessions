@@ -263,15 +263,15 @@ describe('S3/S5 coherent schedule reads and recovery',()=>{
   await f.drain();expect(f.sent.some(input=>input.source.id===target.id)).toBe(false);expect(f.sent).toHaveLength(kind==='series'?1:2);
   await apply();const recovered=await f.source.read(graphCtx,now);expect(recovered.filter(input=>input.source.id===target.id).every(input=>input.template.key==='session.changed')).toBe(true);
  });
- it('foreign or malformed accepted pending evidence refuses visibly; an unapplied mapping proposal is not parsed as accepted',async()=>{
+ it('foreign or malformed accepted pending evidence refuses visibly; a mapping proposal holds reminders without parsing its details',async()=>{
   const f=await synchronizedFixture();await f.source.read(graphCtx,now);const checkpoint=f.ds.all(SessionSyncCheckpoint)[0],initial=structuredClone(checkpoint);
   for(const raw of ['not-json',JSON.stringify({...f.provider(),ref:{connectionId:'foreign',providerSessionId:'meeting-a'}})]){
    Object.assign(checkpoint,{state:'retry-needed',pendingSnapshot:raw});await expect(f.source.read(graphCtx,now)).rejects.toThrow();expect(f.sent).toHaveLength(0);
   }
   Object.assign(checkpoint,{state:'retry-needed',pendingSnapshot:JSON.stringify(f.provider()),providerSessionId:'foreign'});await expect(f.source.read(graphCtx,now)).rejects.toThrow('binding mismatch');
-  Object.assign(checkpoint,initial,{state:'mapping-review',pendingSnapshot:'unapplied opaque proposal'});expect(await f.source.read(graphCtx,now)).toHaveLength(1);
+  Object.assign(checkpoint,initial,{state:'mapping-review',pendingSnapshot:'unapplied opaque proposal'});expect(await f.source.read(graphCtx,now)).toHaveLength(0);
  });
- it('ordinary provider outage and unapplied mapping proposal preserve coherent old schedules and stale warnings',async()=>{
+ it('ordinary provider outage preserves coherent old schedules while mapping review holds reminders',async()=>{
   const f=await synchronizedFixture(),initial=(await f.source.read(graphCtx,now))[0]!;
   vi.spyOn(f.sync.provider,'read').mockRejectedValueOnce(Error('provider unavailable'));
   await expect(f.sync.reconcile(graphCtx,{connectionId,providerSessionId:'meeting-a'})).rejects.toThrow('provider unavailable');
@@ -279,7 +279,44 @@ describe('S3/S5 coherent schedule reads and recovery',()=>{
   const outage=await f.source.read(graphCtx,now);expect(outage).toHaveLength(1);expect(deliveryKey(outage[0]!)).toBe(deliveryKey(initial));
   const result=await f.sync.applyConfirmed(graphCtx,f.provider('meeting-a','2026-11-01T19:00:00.000Z','Unapplied title','r2','new-provider-occurrence'));
   expect(result.state).toBe('mapping-review');const proposed=await f.reader.read(graphCtx);expect(proposed.snapshots[0]).toMatchObject({scheduleComplete:true,occurrence:{title:'Original',syncState:'mapping-review'}});
-  expect((await f.source.preview(graphCtx,initial.source.id))).toMatchObject({total:1,staleOccurrenceIds:[initial.source.id]});
+  expect((await f.source.preview(graphCtx,initial.source.id))).toMatchObject({total:0,staleOccurrenceIds:[initial.source.id]});
+ });
+ it('replacing every date of one recurring series holds its old reminders and leaves a same-title series eligible',async()=>{
+  const f=await synchronizedFixture(true);
+  const before=f.provider();
+  const week=7*24*60*60_000;
+  before.occurrences=Array.from({length:3},(_,index)=>({
+   providerOccurrenceId:index===0?'o1':'before-'+index,
+   startUtc:new Date(Date.parse(before.common.startUtc)+index*week).toISOString(),
+   endUtc:new Date(Date.parse(before.common.endUtc)+index*week).toISOString(),
+  }));
+  const first=f.ds.all(SessionOccurrence).find(row=>row.providerOccurrenceId==='o1'&&
+   row.session.id===f.ds.all(Session).find(row=>row.providerSessionId==='meeting-a').id);
+  await f.sync.applyConfirmed(graphCtx,before);
+  f.ds.all(SessionRegistration).find(row=>row.id==='registration-meeting-a').coverageScope='series';
+  const affected=new Set(f.ds.all(SessionOccurrence).filter(row=>row.session.id===first.session.id).map(row=>row.id));
+  const initial=await f.source.read(graphCtx,now);
+  expect(initial.filter(input=>affected.has(input.source.id))).toHaveLength(3);
+  const replacement=structuredClone(before);
+  replacement.revision='series-moved';
+  replacement.occurrences=replacement.occurrences.map((row,index)=>({
+   providerOccurrenceId:'after-'+index,
+   startUtc:new Date(Date.parse(row.startUtc)+week).toISOString(),
+   endUtc:new Date(Date.parse(row.endUtc)+week).toISOString(),
+  }));
+  replacement.common.startUtc=replacement.occurrences[0]!.startUtc;
+  replacement.common.endUtc=replacement.occurrences[0]!.endUtc;
+  expect(await f.sync.applyConfirmed(graphCtx,replacement)).toMatchObject({
+   state:'mapping-review',missingProviderOccurrenceIds:expect.arrayContaining(['o1','before-1','before-2']),
+  });
+  for(const input of initial.filter(item=>affected.has(item.source.id))){
+   expect(await f.source.current(graphCtx,input)).toBeNull();
+   expect(await f.source.resolveDestination(graphCtx,input)).toBeNull();
+   expect(await f.source.preview(graphCtx,input.source.id)).toMatchObject({total:0,staleOccurrenceIds:[input.source.id]});
+  }
+  await f.drain();
+  expect(f.sent).toHaveLength(1);
+  expect(affected.has(f.sent[0]!.source.id)).toBe(false);
  });
  it('business observation writes and readback share the schedule boundary with concurrent previews/current reads',async()=>{
   const f=await synchronizedFixture(),old=(await f.source.read(graphCtx,now))[0]!;

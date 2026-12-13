@@ -20,6 +20,7 @@ export class ZoomTransportUncertain extends Error {
 export interface ZoomAccess {
   /** Must validate the org/app grant and resolve credentials on the backend. */
   token(ctx:RuntimeContext,connectionId:string):Promise<{accessToken:string;hostUserId:string;accountId:string}>;
+  refreshRejectedAccessToken?(ctx:RuntimeContext,connectionId:string,rejectedAccessToken:string):ReturnType<ZoomAccess['token']>;
 }
 export function parseZoomJson(text:string):unknown {
   // Node 24's reviver source preserves int64 identifiers before JS rounding.
@@ -60,7 +61,7 @@ export function participantInstancePath(uuid:string):string {
 }
 
 /** Zoom may omit or stall an error body. Classification must not block the next audit. */
-async function reportsMissingMeeting(response:Response):Promise<boolean>{
+async function reportsZoomErrorCode(response:Response,code:number):Promise<boolean>{
   if(!response.body)return false;
   const reader=response.body.getReader();
   const decoder=new TextDecoder();
@@ -73,7 +74,7 @@ async function reportsMissingMeeting(response:Response):Promise<boolean>{
       if(!chunk)return false;
       if(chunk.done){
         const error:unknown=JSON.parse(body+decoder.decode());
-        return !!error&&typeof error==='object'&&Reflect.get(error,'code')===3001;
+        return !!error&&typeof error==='object'&&Reflect.get(error,'code')===code;
       }
       bytes+=chunk.value.byteLength;
       if(bytes>8192)return false;
@@ -93,21 +94,27 @@ export class ZoomHttp {
     if(!path.startsWith('/')||path.startsWith('//')||path.includes('#'))throw new TypeError('Zoom API relative path required');
     const grant=await this.access.token(ctx,connectionId);
     if(method!=='GET'){await this.beforeWrite?.(ctx,connectionId);await checkRegistrationMutationBoundary(ctx,connectionId);}
-    let response:Response;
-    try {
-      response=await this.fetcher('https://api.zoom.us/v2'+path,{
-        method,redirect:'error',headers:{Authorization:'Bearer '+grant.accessToken,'Content-Type':'application/json'},
-        ...(body===undefined?{}:{body:JSON.stringify(body)}),
-      });
-    } catch {
-      if(method!=='GET')throw new ZoomTransportUncertain();
-      throw new ZoomApiError(0,'network-unavailable');
+    const send=async(accessToken:string):Promise<Response>=>{
+      try {
+        return await this.fetcher('https://api.zoom.us/v2'+path,{
+          method,redirect:'error',headers:{Authorization:'Bearer '+accessToken,'Content-Type':'application/json'},
+          ...(body===undefined?{}:{body:JSON.stringify(body)}),
+        });
+      } catch {
+        if(method!=='GET')throw new ZoomTransportUncertain();
+        throw new ZoomApiError(0,'network-unavailable');
+      }
+    };
+    let response=await send(grant.accessToken);
+    // One retry for an explicitly rejected read token. Mutations keep their original outcome.
+    if(method==='GET'&&response.status===401&&this.access.refreshRejectedAccessToken&&await reportsZoomErrorCode(response,124)){
+      const fresh=await this.access.refreshRejectedAccessToken(ctx,connectionId,grant.accessToken);
+      if(fresh.accessToken!==grant.accessToken)response=await send(fresh.accessToken);
     }
-    // No automatic writes/retries: 5xx could have committed before failing.
     if(!response.ok) {
       if(method!=='GET' && response.status>=500)throw new ZoomTransportUncertain();
       let code=response.status===401?'grant-disconnected':'provider-error';
-      if(method==='GET'&&response.status===404&&/^\/meetings\/[^/?]+(?:\?show_previous_occurrences=true)?$/u.test(path)&&await reportsMissingMeeting(response)){
+      if(method==='GET'&&response.status===404&&/^\/meetings\/[^/?]+(?:\?show_previous_occurrences=true)?$/u.test(path)&&await reportsZoomErrorCode(response,3001)){
         code='meeting-not-found';
       }
       throw new ZoomApiError(response.status,code,response.headers.get('retry-after')??undefined);

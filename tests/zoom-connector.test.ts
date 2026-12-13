@@ -214,6 +214,25 @@ describe('Zoom provider transport',()=>{
     await expect(h.connector.read(ctx,ref)).rejects.toMatchObject({status:401,code:'grant-disconnected'});
     try{await h.connector.read(ctx,ref);}catch(error){expect(String(error)).not.toMatch(/synthetic-private-token|private-host/);}
   });
+  it('retries a read once when Zoom rejects the access token and never loops on a rejected replacement',async()=>{
+    const token={accessToken:'original',hostUserId:'host-a',accountId:'account-a'};
+    const refreshRejectedAccessToken=vi.fn(async()=>({...token,accessToken:'replacement'}));
+    const fetcher=vi.fn<typeof fetch>(async()=>json({code:124},401));
+    const http=new ZoomHttp({token:async()=>token,refreshRejectedAccessToken},fetcher);
+    await expect(http.request(ctx,ref.connectionId,'/meetings/'+ref.providerSessionId)).rejects.toMatchObject({status:401,code:'grant-disconnected'});
+    expect(refreshRejectedAccessToken).toHaveBeenCalledExactlyOnceWith(ctx,ref.connectionId,'original');
+    expect(fetcher.mock.calls.map(([,init])=>new Headers(init?.headers).get('Authorization')))
+      .toEqual(['Bearer original','Bearer replacement']);
+  });
+  it.each([['PATCH',401,124],['GET',401,4700],['GET',403,124]] as const)('does not refresh or replay %s for HTTP %s and code %s',async(method,status,code)=>{
+    const token={accessToken:'original',hostUserId:'host-a',accountId:'account-a'};
+    const refreshRejectedAccessToken=vi.fn(async()=>({...token,accessToken:'replacement'}));
+    const fetcher=vi.fn<typeof fetch>(async()=>json({code},status));
+    const http=new ZoomHttp({token:async()=>token,refreshRejectedAccessToken},fetcher);
+    await expect(http.request(ctx,ref.connectionId,'/meetings/'+ref.providerSessionId,method)).rejects.toMatchObject({status});
+    expect(refreshRejectedAccessToken).not.toHaveBeenCalled();
+    expect(fetcher).toHaveBeenCalledTimes(1);
+  });
   it('registration reads actual pending/approval state and preserves selected provider email',async()=>{
     const h=harness((_url,init)=>init.method==='POST'?json({registrant_id:'reg-a',join_url:'https://private-link.example.test'},201):json({id:'reg-a',email:'selected@example.test',status:'pending',join_url:'https://private-link.example.test'}));
     const result=await h.connector.register(ctx,{ref,personId:'person-a',email:'selected@example.test',displayName:'First Last',scope:'series',idempotencyKey:'request-a'});

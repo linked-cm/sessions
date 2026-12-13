@@ -32,14 +32,15 @@ export class MainZoomConnector implements SessionProvider<ZoomSettingsV1>{
       if(!connection||connection.providerKind!=='zoom'||connection.health==='disconnected'||connection.providerAccountId!==accountId)throw new Error('Zoom connection grant changed');
     };
     const clock=this.options.now??(()=>new Date());
-    const access={token:async(candidate:typeof ctx,connectionId:string)=>{
+    const token=async(candidate:typeof ctx,connectionId:string,rejectedAccessToken?:string)=>{
       await this.store.admit(candidate,write?'write':'read');await this.options.authorize(candidate,operation,target);
       connectionKey=this.store.key(candidate,'provider-backoff',connectionId);
       const until=this.backoff.get(connectionKey);if(until!==undefined&&until>clock().getTime())throw new ZoomApiError(429,'provider-backoff',new Date(until).toISOString());
-      const grant=await this.options.oauth.token(candidate,connectionId);
+      const grant=await this.options.oauth.token(candidate,connectionId,rejectedAccessToken);
       await currentConnection(candidate,grant.accountId);tokenAccountId=grant.accountId;
       return grant;
-    }};
+    };
+    const access={token,refreshRejectedAccessToken:token};
     const transport=this.options.fetcher??this.options.oauth.fetcher;
     const fetcher:typeof fetch=async(...args)=>{const response=await transport(...args);
       if(response.status===429&&connectionKey){const raw=response.headers.get('retry-after');if(raw){const number=Number(raw),until=Number.isFinite(number)&&number>=0?

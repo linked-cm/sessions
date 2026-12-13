@@ -58,7 +58,7 @@ export class MainZoomOAuth {
         expiresAt:new Date(this.now().getTime()+value.expires_in*1000).toISOString(),scopes:text(value.scope).split(/\s+/).filter(Boolean)};
     }catch{throw new ZoomTransportUncertain();}
   }
-  async token(context:AuthorizedMainContext,connectionId:string):Promise<{accessToken:string;hostUserId:string;accountId:string}>{
+  async token(context:AuthorizedMainContext,connectionId:string,rejectedAccessToken?:string):Promise<{accessToken:string;hostUserId:string;accountId:string}>{
     const ctx=await this.grants.admit(context,'read');identifier(connectionId);
     return this.grants.coordinator.run(this.grants.key(ctx,'grant',connectionId),async()=>{
       const key=this.grants.key(ctx,'oauth-backoff',connectionId),until=this.backoff.get(key);
@@ -66,7 +66,8 @@ export class MainZoomOAuth {
       const current=await this.grants.read(ctx,connectionId);
       if(current.state!=='ready'||current.connectionHealth==='disconnected')throw new ZoomApiError(409,'grant-disconnected');
       let grant=current.grant;
-      if(parseInstant(grant.expiresAt).getTime()<=this.now().getTime()+30_000){
+      // A concurrent request may already have replaced the rejected credential.
+      if(grant.accessToken===rejectedAccessToken||parseInstant(grant.expiresAt).getTime()<=this.now().getTime()+30_000){
         try{
           const refreshed=await this.tokenRequest(ctx,'read',{grant_type:'refresh_token',refresh_token:grant.refreshToken},()=>this.grants.state(ctx,connectionId,'uncertain'));
           grant={...refreshed,hostUserId:grant.hostUserId,accountId:grant.accountId};

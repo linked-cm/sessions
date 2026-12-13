@@ -24,6 +24,42 @@ async function setup(count=2,activated=true,mode:'normal'|'credential-error'|'ou
  return{...f,runtime,sent,send,http,projected,setCredentialHook:(hook:()=>Promise<void>)=>{credentialHook=hook;},providerMeeting,sessionId,occurrenceId,worker:{...ctx,actorId:'worker'},stop:()=>runtime.stop()};
 }
 describe('owned registry reminder host integration',()=>{
+ it.each([false,true])('repairs an unrecorded no-send before the next scheduled batch (expired=%s)',async expired=>{
+  const s=await setup(1);
+  try{
+   const read=s.ds.selectQuery.bind(s.ds),update=s.ds.updateQuery.bind(s.ds);
+   let readsLost=0,writesLost=0;
+   s.ds.selectQuery=async query=>{
+    if(readsLost===0&&s.ds.all(DeliveryAttempt).length===1&&query.toJSON().shape===SessionOccurrence.shape.id){
+     readsLost++;
+     throw new Error('Synthetic post-attempt graph read outage');
+    }
+    return read(query);
+   };
+   s.ds.updateQuery=async query=>{
+    const entry=query.toJSON();
+    if(writesLost===0&&entry.shape===DeliveryAttempt.shape.id&&entry.data?.state==='failed'){
+     writesLost++;
+     throw new Error('Synthetic failure to record that no send happened');
+    }
+    return update(query);
+   };
+   vi.spyOn(s.runtime.components.services.tasks,'start').mockResolvedValue(undefined);
+   await s.runtime.start();
+   const poll=()=>s.runtime.runNative(s.worker,c=>c.worker.reconcileNow());
+   await expect(poll()).rejects.toBeInstanceOf(AggregateError);
+   expect({readsLost,writesLost}).toEqual({readsLost:1,writesLost:1});
+   expect(s.ds.all(DeliveryAttempt).map(row=>row.state)).toEqual(['attempting']);
+   expect(s.send).not.toHaveBeenCalled();
+
+   if(expired)vi.setSystemTime(now.getTime()+3*60000);
+   await poll();
+   await poll();
+   expect(s.ds.all(DeliveryAttempt).map(row=>row.state)).toEqual(expired?['failed']:['failed','accepted']);
+   expect(s.send).toHaveBeenCalledTimes(expired?0:1);
+   if(!expired)expect(JSON.stringify(s.sent[0])).toContain('tk=private0');
+  }finally{await s.stop();}
+ });
  it('drains parallel handoffs before a queued pause and accepts the remaining recipients once after resume',async()=>{
   const s=await setup(5,true,'normal',undefined,2);
   const firstTwo=deferred<void>(),release=deferred<void>();

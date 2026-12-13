@@ -118,9 +118,21 @@ export function createSessionRuntime(input:SessionRuntimeOptions){
     previewHistoryEligibility:dispatcher.checkHistoryEligibility.bind(dispatcher),routes,clock:now});
   const boundSourceRead=source.read.bind(source);
   const boundFixedDispatch=registryExecution.dispatch.bind(registryExecution);
+  // Older Notifications packages have no in-process history repair to run.
+  const recoverableDispatcher=dispatcher as SimpleNotificationDispatcher & {
+    repairNoSendHistory?(ctx:RuntimeContext):Promise<void>;
+  };
+  const repairNoSendHistory=recoverableDispatcher.repairNoSendHistory?.bind(dispatcher);
   const workerOptions:ConstructorParameters<typeof SimpleNotificationWorker>[0]&{concurrency:number}={
     context,enabled:validation.deliveryEnabled,pollMs:input.automation.pollMs,concurrency:deliveryConcurrency,
-    source:{read:(ctx:RuntimeContext,instant:string)=>{if(!sameContext(ctx,context))throw new SessionHostAccessError();return runAutomation(()=>boundSourceRead(context,instant,'due-only'));}},
+    source:{read:(ctx:RuntimeContext,instant:string)=>{
+      if(!sameContext(ctx,context))throw new SessionHostAccessError();
+      return runAutomation(async()=>{
+        try { await repairNoSendHistory?.(context); }
+        catch { reportReminders(); }
+        return boundSourceRead(context,instant,'due-only');
+      });
+    }},
     dispatcher:{dispatch:(ctx:RuntimeContext,input:DeliveryInput,signal?:AbortSignal)=>{if(!sameContext(ctx,context))throw new SessionHostAccessError();return runAutomation(()=>boundFixedDispatch(context,input,signal));}},
     clock:now,onError:()=>reportReminders()};
   const worker=new SimpleNotificationWorker(workerOptions);

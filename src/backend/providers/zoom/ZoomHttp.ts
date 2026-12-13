@@ -98,7 +98,8 @@ export class ZoomHttp {
     const send=async(accessToken:string):Promise<Response>=>{
       try {
         return await this.fetcher('https://api.zoom.us/v2'+path,{
-          method,redirect:'error',headers:{Authorization:'Bearer '+accessToken,'Content-Type':'application/json'},
+          method,redirect:'error',signal:AbortSignal.timeout(10_000),
+          headers:{Authorization:'Bearer '+accessToken,'Content-Type':'application/json'},
           ...(body===undefined?{}:{body:JSON.stringify(body)}),
         });
       } catch {

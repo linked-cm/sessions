@@ -42,6 +42,8 @@ The process re-reads current provider truth and periodically audits domain check
 A crash can lose an in-memory hint; the audit repairs known records. Provider failures
 retain last-known schedules and visible retry health. Actual Retry-After is respected;
 no participant, invitation, chat or safety-action cap is introduced.
+Each Zoom REST request has a ten-second transport deadline. A timed-out write
+uses the existing reconciliation path for unknown outcomes.
 
 OAuth state is expiring, actor/scope-bound and one use; verifiers/grants are encrypted.
 Rotation is serialized per connection and recorded uncertain before the external POST.

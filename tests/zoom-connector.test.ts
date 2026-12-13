@@ -214,6 +214,41 @@ describe('Zoom provider transport',()=>{
     await expect(h.connector.read(ctx,ref)).rejects.toMatchObject({status:401,code:'grant-disconnected'});
     try{await h.connector.read(ctx,ref);}catch(error){expect(String(error)).not.toMatch(/synthetic-private-token|private-host/);}
   });
+  it.each([
+    ['GET','headers',{code:'network-unavailable'}],
+    ['GET','body',{code:'invalid-response'}],
+    ['POST','headers',{name:'ZoomTransportUncertain'}],
+    ['PATCH','body',{name:'ZoomTransportUncertain'}],
+    ['DELETE','headers',{name:'ZoomTransportUncertain'}],
+  ] as const)('stops a stalled %s while waiting for %s without retrying',async(method,stage,outcome)=>{
+    const deadline=new AbortController();
+    const timeout=vi.spyOn(AbortSignal,'timeout').mockReturnValue(deadline.signal);
+    let captureSignal!:(signal:AbortSignal|null|undefined)=>void;
+    const started=new Promise<AbortSignal|null|undefined>(resolve=>{captureSignal=resolve;});
+    const grant={accessToken:'synthetic-token',hostUserId:'host-a',accountId:'account-a'};
+    const refreshRejectedAccessToken=vi.fn(async()=>grant);
+    const fetcher=vi.fn<typeof fetch>(async(_url,init)=>{
+      const signal=init?.signal;
+      captureSignal(signal);
+      if(stage==='headers')return new Promise<Response>((_resolve,reject)=>{
+        signal?.addEventListener('abort',()=>reject(signal.reason),{once:true});
+      });
+      return new Response(new ReadableStream({
+        start(stream){signal?.addEventListener('abort',()=>stream.error(signal.reason),{once:true});},
+      }));
+    });
+    const http=new ZoomHttp({token:async()=>grant,refreshRejectedAccessToken},fetcher);
+    try{
+      const pending=expect(http.request(ctx,ref.connectionId,'/meetings/'+ref.providerSessionId,method))
+        .rejects.toMatchObject(outcome);
+      expect(await started).toBe(deadline.signal);
+      deadline.abort(new DOMException('Synthetic timeout','TimeoutError'));
+      await pending;
+      expect(timeout).toHaveBeenCalledExactlyOnceWith(10_000);
+      expect(fetcher).toHaveBeenCalledOnce();
+      expect(refreshRejectedAccessToken).not.toHaveBeenCalled();
+    }finally{timeout.mockRestore();}
+  });
   it('retries a read once when Zoom rejects the access token and never loops on a rejected replacement',async()=>{
     const token={accessToken:'original',hostUserId:'host-a',accountId:'account-a'};
     const refreshRejectedAccessToken=vi.fn(async()=>({...token,accessToken:'replacement'}));

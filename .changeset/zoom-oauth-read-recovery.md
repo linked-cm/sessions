@@ -9,3 +9,6 @@ reconciliation behavior.
 
 Show definitive grant rejection and unresolved token rotation in the organizer.
 Reauthorizing the same Zoom account restores the existing connection.
+
+Bound OAuth exchanges and Zoom REST requests to ten seconds per HTTP attempt.
+A timed-out write retains its uncertain outcome for reconciliation.

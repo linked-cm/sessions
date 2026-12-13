@@ -45,8 +45,14 @@ no participant, invitation, chat or safety-action cap is introduced.
 
 OAuth state is expiring, actor/scope-bound and one use; verifiers/grants are encrypted.
 Rotation is serialized per connection and recorded uncertain before the external POST.
-An unresolved rotation is not automatically replayed after restart. Reauthorization
-preserves an existing connection's identity and refuses a different Zoom account.
+An explicit invalid-token response to a Zoom read can trigger one refresh and one
+retry. Concurrent reads of the same rejected token share the rotation. The retry
+uses the original account and host and rechecks its target authorization before I/O.
+Mutations retain their existing outcome and reconciliation path.
+
+An unresolved rotation requires reauthorization. The organizer reports an uncertain
+rotation as unavailable and a definitive rejection as disconnected. Reauthorization
+preserves the existing connection's identity and refuses a different Zoom account.
 
 Creates/edits record attributed encrypted domain evidence before external mutation.
 Accepted provider snapshots are retained before local projection; repair performs a

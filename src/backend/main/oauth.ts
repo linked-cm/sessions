@@ -1,7 +1,7 @@
 import {createHash,randomBytes} from 'node:crypto';
 import {parseInstant} from '@linked.cm/notifications/models';
 import type {AuthorizedMainContext} from '../../contracts/runtime.js';
-import {ZoomApiError,ZoomTransportUncertain,parseZoomJson,record,text,ZoomHttp} from '../providers/zoom/ZoomHttp.js';
+import {ZoomApiError,ZoomTransportUncertain,parseZoomJson,record,text,ZoomHttp,type ZoomRequestGrant} from '../providers/zoom/ZoomHttp.js';
 import type {ZoomGrant} from '../providers/zoom/ZoomPrivateCodec.js';
 import {MainGraphZoomGrantStore} from './grants.js';
 import {identifier} from './context.js';
@@ -58,7 +58,7 @@ export class MainZoomOAuth {
         expiresAt:new Date(this.now().getTime()+value.expires_in*1000).toISOString(),scopes:text(value.scope).split(/\s+/).filter(Boolean)};
     }catch{throw new ZoomTransportUncertain();}
   }
-  async token(context:AuthorizedMainContext,connectionId:string,rejectedAccessToken?:string):Promise<{accessToken:string;hostUserId:string;accountId:string}>{
+  async token(context:AuthorizedMainContext,connectionId:string,rejectedGrant?:ZoomRequestGrant):Promise<ZoomRequestGrant>{
     const ctx=await this.grants.admit(context,'read');identifier(connectionId);
     return this.grants.coordinator.run(this.grants.key(ctx,'grant',connectionId),async()=>{
       const key=this.grants.key(ctx,'oauth-backoff',connectionId),until=this.backoff.get(key);
@@ -66,8 +66,9 @@ export class MainZoomOAuth {
       const current=await this.grants.read(ctx,connectionId);
       if(current.state!=='ready'||current.connectionHealth==='disconnected')throw new ZoomApiError(409,'grant-disconnected');
       let grant=current.grant;
+      if(rejectedGrant&&(grant.accountId!==rejectedGrant.accountId||grant.hostUserId!==rejectedGrant.hostUserId))throw new ZoomApiError(409,'grant-disconnected');
       // A concurrent request may already have replaced the rejected credential.
-      if(grant.accessToken===rejectedAccessToken||parseInstant(grant.expiresAt).getTime()<=this.now().getTime()+30_000){
+      if(grant.accessToken===rejectedGrant?.accessToken||parseInstant(grant.expiresAt).getTime()<=this.now().getTime()+30_000){
         try{
           const refreshed=await this.tokenRequest(ctx,'read',{grant_type:'refresh_token',refresh_token:grant.refreshToken},()=>this.grants.state(ctx,connectionId,'uncertain'));
           grant={...refreshed,hostUserId:grant.hostUserId,accountId:grant.accountId};

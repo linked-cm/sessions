@@ -3,7 +3,7 @@ import {MainSessionOrganizerService,type MainOrganizerOptions} from '../src/back
 import {createMainZoomServices} from '../src/backend/main/composition.js';
 import {inputDto} from '../src/backend/host/dto.js';
 import {MainReminderPolicyStore,ReminderSettingsConflictError,ReminderSettingsUnavailableError,type ReminderPolicyWrite} from '../src/backend/main/reminderPolicies.js';
-import {Session,SessionConnection,SessionOccurrence,SessionRegistration,SessionReminderAudience,SessionReminderPolicy,SessionSyncCheckpoint} from '../src/shapes/models.js';
+import {Session,SessionConnection,SessionOccurrence,SessionRegistration,SessionReminderAudience,SessionReminderPolicy,SessionSyncCheckpoint,ZoomGrantRecord} from '../src/shapes/models.js';
 import type {AuthorizedMainContext,SessionOperationStatus} from '../src/index.js';
 import {mainContext as ctx,mainBinding,selectRows} from './fixtures/main-backend.js';
 import {nonZoomProvider} from './fixtures/provider.js';
@@ -35,6 +35,33 @@ describe('main-only organizer DTO methods',()=>{
     const result=await f.service.overview(ctx);expect(JSON.stringify(result)).not.toContain(secret);
     expect(result.sessions[0]!.registrationCounts).toEqual({approved:1});expect(result.sessions[0]!.syncState).toBe('mapping-review');
     expect(result.worker).toEqual({enabled:false,running:false});expect(result).not.toHaveProperty('deliveryOwner');expect(result.scope.branchId).toBe('main');
+  });
+  it('shows a rejected or uncertain Zoom grant on the bound connection only',async()=>{
+    const {ds,binding}=mainDsl();
+    const [stored]=ds.all(SessionConnection);
+    const linkedGrant={...dslCtx,id:'https://test.example/grant',connection:{id:dslConnectionId},encryptedGrant:secret};
+    stored.credentialReference=linkedGrant.id;
+    ds.seed(ZoomGrantRecord,{...linkedGrant,state:'ready'});
+    ds.seed(ZoomGrantRecord,{...linkedGrant,id:'https://test.example/unbound-grant',state:'disconnected'});
+    const foreignGrant={...linkedGrant,id:'https://test.example/foreign-grant',applicationId:'other-app',state:'disconnected'};
+    ds.seed(ZoomGrantRecord,foreignGrant);
+    const service=new MainSessionOrganizerService({...fixture().service.options,binding});
+    const health=async()=>{
+      const overview=await service.overview(dslCtx);
+      expect(JSON.stringify(overview)).not.toContain(secret);
+      return overview.connections[0]?.health;
+    };
+    stored.credentialReference=foreignGrant.id;
+    expect(await health()).toBe('connected');
+    stored.credentialReference=linkedGrant.id;
+    expect(await health()).toBe('connected');
+    ds.all(ZoomGrantRecord)[0].state='disconnected';
+    expect(await health()).toBe('disconnected');
+    ds.all(ZoomGrantRecord)[0].state='uncertain';
+    expect(await health()).toBe('unavailable');
+    expect(stored.health).toBe('connected');
+    ds.all(ZoomGrantRecord)[0].state='ready';
+    expect(await health()).toBe('connected');
   });
   it('off/draft/foreign actor refuse before any graph or provider calls and enabled main control works',async()=>{
     const f=fixture(),query=selectRows(SessionConnection,()=>[connection]);f.enabled(false);

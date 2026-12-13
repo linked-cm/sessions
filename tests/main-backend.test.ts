@@ -50,6 +50,19 @@ describe('main backend admission and direct operations',()=>{
     const restarted=new MainZoomOAuth(store,options);await expect(restarted.token(ctx,'conn-a')).rejects.toMatchObject({code:'grant-disconnected'});
     expect(fetcher).toHaveBeenCalledTimes(2);
   });
+  it.each(['accountId','hostUserId'] as const)('refuses a rejected read from the previous Zoom %s before rotating the new grant',async(field)=>{
+    const h=mainBinding(),store=new MainGraphZoomGrantStore(h.binding,codec,new SessionProcessCoordinator(),clock);
+    const saved={accessToken:'current',refreshToken:'current-refresh',expiresAt:'2026-11-01T17:00:00Z',scopes:[],accountId:'account-a',hostUserId:'host-a'};
+    vi.spyOn(store,'read').mockResolvedValue({id:'g',version:'v1',state:'ready',grant:saved});
+    const state=vi.spyOn(store,'state').mockResolvedValue(),replace=vi.spyOn(store,'replace').mockResolvedValue();
+    const fetcher=vi.fn(async()=>Response.json({access_token:'new',refresh_token:'new-refresh',expires_in:3600,scope:'meeting:read:meeting'}));
+    const oauth=new MainZoomOAuth(store,{clientId:'synthetic',clientSecret:'synthetic',registeredRedirectUris:[],stateLifetimeMs:60000,fetcher,now:clock});
+    const rejected={accessToken:'previous',accountId:saved.accountId,hostUserId:saved.hostUserId};
+    await expect(oauth.token(ctx,'conn-a',{...rejected,[field]:'previous-binding'})).rejects.toMatchObject({code:'grant-disconnected'});
+    expect(fetcher).not.toHaveBeenCalled();expect(state).not.toHaveBeenCalled();expect(replace).not.toHaveBeenCalled();
+    expect((await oauth.token(ctx,'conn-a',rejected)).accessToken).toBe('new');
+    expect(fetcher).toHaveBeenCalledOnce();expect(replace).toHaveBeenCalledOnce();
+  });
   it('OAuth one-use state expires/refuses replay and valid main consumption works exactly once',async()=>{
     const h=mainBinding(),store=new MainGraphZoomGrantStore(h.binding,codec,new SessionProcessCoordinator(),clock);
     const row={used:false,expiresAt:new Date(now.getTime()+10000),connectionId:'conn-a',redirectUri:'https://example.test/callback',encryptedVerifier:''};
@@ -82,6 +95,27 @@ describe('main backend admission and direct operations',()=>{
     expect(fetcher).not.toHaveBeenCalled();
     await expect(provider.read({...ctx,branchId:'draft'} as unknown as AuthorizedMainContext,snapshot.ref)).rejects.toMatchObject({code:'access-denied'});
     expect(fetcher).not.toHaveBeenCalled();
+  });
+  it.each([true,false])('rechecks meeting access after rejected-token recovery, revoked=%s',async(revoked)=>{
+    const h=mainBinding();
+    const ref={...snapshot.ref,providerSessionId:'12345678901'};
+    const fetcher=vi.fn(async()=>Response.json({id:ref.providerSessionId,type:2,topic:'Synthetic meeting',
+      start_time:'2026-11-01T19:00:00Z',timezone:'UTC',duration:60,settings:{}}));
+    fetcher.mockResolvedValueOnce(Response.json({code:124},{status:401}));
+    const initial={accessToken:'synthetic',hostUserId:'host-a',accountId:'account-a'};
+    const admit=vi.fn(async()=>{});
+    selectRows(SessionConnection,()=>[{id:ref.connectionId,providerKind:'zoom',providerAccountId:initial.accountId,health:'connected'}]);
+    const grants=new MainGraphZoomGrantStore(h.binding,codec,new SessionProcessCoordinator(),clock);
+    const oauth=new MainZoomOAuth(grants,{clientId:'synthetic',clientSecret:'synthetic',registeredRedirectUris:[],stateLifetimeMs:60000,fetcher});
+    vi.spyOn(oauth,'token').mockImplementation(async(_context,_connection,rejected)=>{
+      if(!rejected)return initial;
+      if(revoked)admit.mockRejectedValue(new Error('revoked'));
+      return {...initial,accessToken:'synthetic-rotated'};
+    });
+    const provider=new MainZoomConnector({binding:h.binding,oauth,fetcher,authorize:admit});
+    if(revoked)await expect(provider.read(ctx,ref)).rejects.toThrow('revoked');
+    else await expect(provider.read(ctx,ref)).resolves.toMatchObject({ref,common:{title:'Synthetic meeting'}});
+    expect(fetcher).toHaveBeenCalledTimes(revoked?1:2);
   });
   it('confirmed-write-gap repairs projection without a second provider create, including a new service instance',async()=>{
     const h=mainBinding(),coordinator=new SessionProcessCoordinator(),rows:Record<string,unknown>[]=[];

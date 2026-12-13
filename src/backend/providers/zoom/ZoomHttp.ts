@@ -17,10 +17,11 @@ export function isMissingZoomMeeting(error:unknown):error is ZoomApiError {
 export class ZoomTransportUncertain extends Error {
   constructor(){super('Zoom operation outcome requires reconciliation');this.name='ZoomTransportUncertain';}
 }
+export interface ZoomRequestGrant {accessToken:string;hostUserId:string;accountId:string}
 export interface ZoomAccess {
   /** Must validate the org/app grant and resolve credentials on the backend. */
-  token(ctx:RuntimeContext,connectionId:string):Promise<{accessToken:string;hostUserId:string;accountId:string}>;
-  refreshRejectedAccessToken?(ctx:RuntimeContext,connectionId:string,rejectedAccessToken:string):ReturnType<ZoomAccess['token']>;
+  token(ctx:RuntimeContext,connectionId:string):Promise<ZoomRequestGrant>;
+  refreshRejectedAccessToken?(ctx:RuntimeContext,connectionId:string,rejectedGrant:ZoomRequestGrant):Promise<ZoomRequestGrant>;
 }
 export function parseZoomJson(text:string):unknown {
   // Node 24's reviver source preserves int64 identifiers before JS rounding.
@@ -92,7 +93,7 @@ export class ZoomHttp {
     readonly beforeWrite?:(ctx:RuntimeContext,connectionId:string)=>Promise<void>){}
   async request(ctx:RuntimeContext,connectionId:string,path:string,method='GET',body?:unknown):Promise<unknown> {
     if(!path.startsWith('/')||path.startsWith('//')||path.includes('#'))throw new TypeError('Zoom API relative path required');
-    const grant=await this.access.token(ctx,connectionId);
+    const {accessToken,accountId,hostUserId}=await this.access.token(ctx,connectionId);
     if(method!=='GET'){await this.beforeWrite?.(ctx,connectionId);await checkRegistrationMutationBoundary(ctx,connectionId);}
     const send=async(accessToken:string):Promise<Response>=>{
       try {
@@ -105,11 +106,12 @@ export class ZoomHttp {
         throw new ZoomApiError(0,'network-unavailable');
       }
     };
-    let response=await send(grant.accessToken);
+    let response=await send(accessToken);
     // One retry for an explicitly rejected read token. Mutations keep their original outcome.
     if(method==='GET'&&response.status===401&&this.access.refreshRejectedAccessToken&&await reportsZoomErrorCode(response,124)){
-      const fresh=await this.access.refreshRejectedAccessToken(ctx,connectionId,grant.accessToken);
-      if(fresh.accessToken!==grant.accessToken)response=await send(fresh.accessToken);
+      const fresh=await this.access.refreshRejectedAccessToken(ctx,connectionId,{accessToken,accountId,hostUserId});
+      if(fresh.accountId!==accountId||fresh.hostUserId!==hostUserId)throw new ZoomApiError(409,'grant-disconnected');
+      if(fresh.accessToken!==accessToken)response=await send(fresh.accessToken);
     }
     if(!response.ok) {
       if(method!=='GET' && response.status>=500)throw new ZoomTransportUncertain();

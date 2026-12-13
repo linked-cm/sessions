@@ -220,9 +220,17 @@ describe('Zoom provider transport',()=>{
     const fetcher=vi.fn<typeof fetch>(async()=>json({code:124},401));
     const http=new ZoomHttp({token:async()=>token,refreshRejectedAccessToken},fetcher);
     await expect(http.request(ctx,ref.connectionId,'/meetings/'+ref.providerSessionId)).rejects.toMatchObject({status:401,code:'grant-disconnected'});
-    expect(refreshRejectedAccessToken).toHaveBeenCalledExactlyOnceWith(ctx,ref.connectionId,'original');
+    expect(refreshRejectedAccessToken).toHaveBeenCalledExactlyOnceWith(ctx,ref.connectionId,token);
     expect(fetcher.mock.calls.map(([,init])=>new Headers(init?.headers).get('Authorization')))
       .toEqual(['Bearer original','Bearer replacement']);
+  });
+  it.each(['accountId','hostUserId'] as const)('does not retry with a replacement Zoom %s',async(field)=>{
+    const token={accessToken:'original',hostUserId:'host-a',accountId:'account-a'};
+    const refreshRejectedAccessToken=vi.fn(async()=>({...token,[field]:'replacement-binding',accessToken:'replacement'}));
+    const fetcher=vi.fn<typeof fetch>(async()=>json({code:124},401));
+    const http=new ZoomHttp({token:async()=>token,refreshRejectedAccessToken},fetcher);
+    await expect(http.request(ctx,ref.connectionId,'/meetings/'+ref.providerSessionId)).rejects.toMatchObject({code:'grant-disconnected'});
+    expect(fetcher).toHaveBeenCalledTimes(1);
   });
   it.each([['PATCH',401,124],['GET',401,4700],['GET',403,124]] as const)('does not refresh or replay %s for HTTP %s and code %s',async(method,status,code)=>{
     const token={accessToken:'original',hostUserId:'host-a',accountId:'account-a'};

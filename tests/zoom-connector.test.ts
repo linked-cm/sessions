@@ -131,6 +131,77 @@ describe('Zoom provider transport',()=>{
     });
     expect(h.fetcher.mock.calls.filter(call=>call[1]?.method==='PATCH')).toHaveLength(1);
   });
+  it.each(['correct','wrong-meeting','wrong-occurrence','duplicate-occurrence','deleted-occurrence',
+    'deleted-parent','wrong-reported-occurrence'] as const)
+  ('checks a targeted update readback against the exact meeting and date (%s)',async variant=>{
+    const previous='2026-11-01T05:30:00Z';
+    const moved='2026-11-02T05:30:00Z';
+    const a={occurrence_id:'occ-a',start_time:previous,duration:60,status:'available'};
+    const b={occurrence_id:'occ-b',start_time:'2026-11-08T06:30:00Z',duration:60,status:'available'};
+    let written=false;
+    const h=harness((url,init)=>{
+      if(init.method==='PATCH'){
+        expect(url.searchParams.get('occurrence_id')).toBe(a.occurrence_id);
+        written=true;
+        return new Response(null,{status:204});
+      }
+      if(!written)return json(meeting({type:8,occurrences:[a,b]}));
+      expect(url.searchParams.get('occurrence_id')).toBe(a.occurrence_id);
+      const updated={...a,start_time:moved,status:variant==='deleted-occurrence'?'deleted':'available'};
+      const occurrences=variant==='wrong-occurrence'?[a,{...b,start_time:moved}]:
+        variant==='duplicate-occurrence'?[updated,{...b,occurrence_id:a.occurrence_id}]:[updated,b];
+      return json(meeting({type:8,start_time:moved,occurrences,
+        ...(variant==='wrong-meeting'?{id:'12345678901'}:{}),
+        ...(variant==='deleted-parent'?{status:'deleted'}:{}),
+        ...(variant==='wrong-reported-occurrence'?{occurrences:[],occurrence_id:'occ-b'}:{})}));
+    });
+    const before=await h.connector.read(ctx,ref);
+    const result=await h.connector.update(ctx,{...ref,providerOccurrenceId:a.occurrence_id},{
+      scope:'occurrence',expectedRevisionScope:'series',expectedRevision:before.revision,common:{startUtc:moved},
+    });
+    expect(h.fetcher.mock.calls.filter(call=>call[1]?.method==='PATCH')).toHaveLength(1);
+    if(variant==='correct'){
+      expect(result).toMatchObject({state:'confirmed',value:{ref,
+        occurrences:[expect.objectContaining({startUtc:'2026-11-02T05:30:00.000Z'}),
+          expect.objectContaining({providerOccurrenceId:b.occurrence_id,startUtc:'2026-11-08T06:30:00.000Z'})]}});
+    }else expect(result).toMatchObject({state:'uncertain',operationId:expect.any(String)});
+  });
+  it.each(['correct','anchor-only','partial','duplicate-id','deleted-duplicate','missing-plan'] as const)
+  ('only confirms a fixed-time series move after verifying all planned dates (%s)',async variant=>{
+    const original=['2026-11-01T05:30:00Z','2026-11-08T05:30:00Z'];
+    const expected=['2026-11-01T06:30:00Z','2026-11-08T06:30:00Z'];
+    const row=(starts:string[],prefix:string)=>starts.map((start_time,index)=>({
+      occurrence_id:prefix+index,start_time,duration:60,status:'available',
+    }));
+    const recurrence={type:2,repeat_interval:1,weekly_days:'1',end_times:2} as const;
+    let written=false;
+    const h=harness((url,init)=>{
+      expect(url.searchParams.has('occurrence_id')).toBe(false);
+      if(init.method==='PATCH'){
+        expect(JSON.parse(String(init.body))).toEqual({start_time:expected[0],duration:60,recurrence});
+        written=true;return new Response(null,{status:204});
+      }
+      const scheduled=variant==='anchor-only'?row(original,'old'):
+        variant==='partial'?row([expected[0]!,original[1]!],'partial'):row(expected,'new');
+      if(variant==='duplicate-id')scheduled[1]!.occurrence_id=scheduled[0]!.occurrence_id;
+      if(variant==='deleted-duplicate')scheduled.push({...scheduled[0]!,status:'deleted'});
+      return json(meeting({type:8,timezone:'UTC',recurrence,
+        start_time:written?expected[0]:original[0],occurrences:written?scheduled:row(original,'old')}));
+    });
+    const before=await h.connector.read(ctx,ref);
+    const result=h.connector.update(ctx,ref,{scope:'series',expectedRevision:before.revision,
+      common:{startUtc:expected[0]!,endUtc:'2026-11-01T07:30:00Z'},providerSettings:{recurrence},
+      ...(variant==='missing-plan'?{}:{expectedOccurrences:expected.map(startUtc=>({
+        startUtc,endUtc:new Date(Date.parse(startUtc)+3600000).toISOString(),
+      }))})});
+    if(variant==='missing-plan'){
+      await expect(result).rejects.toThrow('requires all expected occurrence windows');
+      expect(h.fetcher.mock.calls.filter(call=>call[1]?.method==='PATCH')).toHaveLength(0);
+    }else{
+      expect(await result).toMatchObject({state:variant==='correct'?'confirmed':'uncertain'});
+      expect(h.fetcher.mock.calls.filter(call=>call[1]?.method==='PATCH')).toHaveLength(1);
+    }
+  });
   it('lostCreate is uncertain with one POST and never automatically retries',async()=>{
     const h=harness(()=>{throw new Error('synthetic response lost after commit');});
     const result=await h.connector.create(ctx,{connectionId:ref.connectionId,

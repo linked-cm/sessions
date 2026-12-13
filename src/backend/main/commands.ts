@@ -136,7 +136,17 @@ export class MainZoomCommandService extends MainSessionStore {
     return this.provider.update(ctx,ref,{...edit,expectedRevisionScope:'series'});
   }
   private async project(ctx:AuthorizedMainContext,envelope:CommandEnvelope,key:string):Promise<SessionOperationStatus>{
-    if(!envelope.snapshot)throw new Error('Confirmed provider snapshot missing');
+    const snapshot=envelope.snapshot;
+    if(!snapshot)throw new Error('Confirmed provider snapshot missing');
+    const command=envelope.command;
+    if(snapshot.ref.connectionId!==commandConnection(command)||
+      (command.kind!=='create'&&snapshot.ref.providerSessionId!==command.ref.providerSessionId)){
+      delete envelope.snapshot;
+      envelope.status={...envelope.status,state:'uncertain',reason:'provider-outcome-unknown'};
+      this.observed.delete(key);
+      await this.save(ctx,envelope);
+      return structuredClone(envelope.status);
+    }
     // Persist the confirmed provider outcome before projecting local schedule records.
     try{await this.save(ctx,envelope);}
     catch(error){
@@ -146,8 +156,8 @@ export class MainZoomCommandService extends MainSessionStore {
     this.observed.delete(key);
     let result;
     try{result=envelope.command.kind==='cancel'?await this.sync.applyCancellation(ctx,envelope.command.scope==='series'?
-      {connectionId:envelope.command.ref.connectionId,providerSessionId:envelope.command.ref.providerSessionId}:envelope.command.ref,envelope.command.scope,envelope.snapshot):
-      await this.sync.reconcile(ctx,{connectionId:envelope.snapshot.ref.connectionId,providerSessionId:envelope.snapshot.ref.providerSessionId});}
+      {connectionId:envelope.command.ref.connectionId,providerSessionId:envelope.command.ref.providerSessionId}:envelope.command.ref,envelope.command.scope,snapshot):
+      await this.sync.reconcile(ctx,{connectionId:snapshot.ref.connectionId,providerSessionId:snapshot.ref.providerSessionId});}
     catch{return structuredClone(envelope.status);}
     envelope.status=result.state==='mapping-review'?{...envelope.status,state:'mapping-review',sessionId:result.sessionId,
       missingProviderOccurrenceIds:[...result.missingProviderOccurrenceIds]}:

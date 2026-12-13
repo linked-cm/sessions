@@ -15,10 +15,13 @@ export interface CommonSessionData {
 export interface SessionDraft<Settings> {
   connectionId: string; common: CommonSessionData; providerSettings: Settings;
 }
+export type SeriesOccurrenceWindow = Pick<CommonSessionData,'startUtc'|'endUtc'>;
 export interface SessionEdit<Settings> {
   scope: EditScope; expectedRevision: string;
   /** An occurrence edit can use the revision of the series snapshot that supplied it. */
   expectedRevisionScope?: 'series';
+  /** Full expected set of active windows after a fixed-time series schedule edit. */
+  expectedOccurrences?: readonly SeriesOccurrenceWindow[];
   common: Partial<CommonSessionData>; providerSettings?: Partial<Settings>;
 }
 export interface ProviderSessionSummary {

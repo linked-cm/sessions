@@ -106,6 +106,17 @@ callers can continue to use the revision from an occurrence-specific read. A
 one-off organizer edit updates the meeting itself and keeps the projected local
 occurrence ID after Zoom confirms it is a scheduled one-off. A recurring response
 with missing dates cannot widen an occurrence edit to the whole series.
+Readback must name the requested meeting and must agree with the selected
+occurrence when Zoom returns its row. A contradictory response produces an
+uncertain command result and cannot project another meeting.
+
+To move a fixed-time Zoom series, send the full expected set of active
+`{startUtc, endUtc}` windows as `expectedOccurrences` on `updateSettings` or
+`SessionEdit`, along with the new schedule fields. An edit without this evidence
+is refused before PATCH. The confirmation checks dates independently of Zoom's
+occurrence IDs. A partial or contradictory provider result remains uncertain.
+Title changes and individual date moves use their existing revision checks.
+
 Registration target/policy authorization is refreshed after waits; identical
 concurrent confirmation retries return the same persisted operation result.
 

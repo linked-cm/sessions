@@ -78,7 +78,9 @@ const inputs:Record<Exclude<SessionHostOperation,'webhook'|'deauthorization'>,Ch
   'organizer.listImportable':object({connectionId:string},{cursor:string}),
   'organizer.importSession':object({operationId:string,connectionId:string,providerSessionId:string}),
   'organizer.createSession':object({operationId:string,connectionId:string,common,providerSettings:fullSettings}),
-  'organizer.updateSettings':object({operationId:string,occurrenceId:string,expectedRevision:string,scope},{common:partialCommon,providerSettings:settings}),
+  'organizer.updateSettings':object({operationId:string,occurrenceId:string,expectedRevision:string,scope},{
+    common:partialCommon,providerSettings:settings,expectedOccurrences:list(object({startUtc:canonicalUtc,endUtc:canonicalUtc}),true),
+  }),
   'organizer.commandStatus':object({operationId:string}),
   'organizer.connectionGrants':object({connectionId:string,grantedApplicationIds:list(string)}),
   'organizer.preview':object({occurrenceId:string}),

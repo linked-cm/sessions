@@ -139,6 +139,40 @@ describe('main backend admission and direct operations',()=>{
     await expect(restarted.execute(ctx,'op-a',different,'series')).rejects.toThrow('Operation ID already used');
     expect(provider.update).toHaveBeenCalledExactlyOnceWith(ctx,command.ref,command.edit);
   });
+  it.each(['matching','different-meeting','different-connection'] as const)
+  ('projects only a correctly bound edit result, including after restart (%s)',async variant=>{
+    const h=mainBinding(),rows:Record<string,unknown>[]=[];
+    selectRows(SessionConnection,()=>[{id:snapshot.ref.connectionId,providerKind:'zoom',health:'connected'}]);
+    selectRows(SessionCommandResult,()=>rows);
+    mutations(SessionCommandResult,async(kind,value,id)=>{
+      if(kind==='create'){if(!rows.length)rows.push({id,...value as object});}
+      else Object.assign(rows[0]!,value);
+    });
+    const responseRef={...snapshot.ref,
+      ...(variant==='different-meeting'?{providerSessionId:'12345678901'}:{}),
+      ...(variant==='different-connection'?{connectionId:'conn-other'}:{})};
+    const provider={...nonZoomProvider(),create:vi.fn(async()=>({state:'confirmed' as const,value:snapshot})),update:vi.fn(async()=>({
+      state:'confirmed' as const,value:{...snapshot,ref:responseRef},
+    }))};
+    const sync={applyCancellation:vi.fn(),reconcile:vi.fn(async()=>({
+      state:'synced' as const,sessionId:'session-a',revision:'r1',
+    }))};
+    const service=()=>new MainZoomCommandService(h.binding,provider,sync,codec,new SessionProcessCoordinator(),
+      {publisher:{publish:async()=>{}},now:clock});
+    const command={kind:'update',ref:snapshot.ref,
+      edit:{scope:'series',expectedRevision:'r0',common:{title:'Renamed'}}} as const;
+    const result=await service().execute(ctx,'edit-op',command);
+    if(variant==='matching'){
+      expect(result.state).toBe('confirmed');
+      expect(sync.reconcile).toHaveBeenCalledExactlyOnceWith(ctx,snapshot.ref);
+    }else{
+      expect(result).toMatchObject({state:'uncertain',reason:'provider-outcome-unknown'});
+      expect(sync.reconcile).not.toHaveBeenCalled();
+    }
+    expect(await service().execute(ctx,'edit-op',command)).toEqual(result);
+    expect(provider.update).toHaveBeenCalledOnce();
+    expect(sync.reconcile).toHaveBeenCalledExactlyOnceWith(ctx,snapshot.ref);
+  });
   it('provider failure retains last-known schedule and records retry health with actual backoff',async()=>{
     const h=mainBinding(),publisher={publish:vi.fn(async()=>{})};
     const occurrence={id:'old',startUtc:new Date(common.startUtc),endUtc:new Date(common.endUtc),state:'scheduled'};

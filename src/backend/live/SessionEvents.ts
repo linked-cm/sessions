@@ -26,7 +26,9 @@ export type SessionEventSubscription = SessionEventSubscriptionBase & (
       mode: 'collection';
       sessionIds?: never;
       /** Recheck CURRENT app/session authority and actual ownership of this event
-       * ID in the retained authenticated context, including runtime/resource bounds. */
+       * ID in the retained authenticated context, including runtime/resource bounds.
+       * Reject/false drops that one event; the stream stays open (`authorize` still
+       * guards the stream itself). */
       authorizeSession(context: AuthorizedMainContext, sessionId: string): Promise<boolean>;
     }
 );
@@ -93,6 +95,8 @@ export class SessionEvents implements SessionChangePublisher {
     let checkTimer: unknown;
     let subscriber: Subscriber | undefined;
     let checking: Promise<void> | null = null;
+    let checkingEvent: SessionChange | undefined;
+    let coalescedDistinctHint = false;
     const pending = new Map<string, SessionChange>();
     let resolveClosed!: (value: false) => void;
     const closedResult = new Promise<false>(resolve => { resolveClosed = resolve; });
@@ -136,25 +140,50 @@ export class SessionEvents implements SessionChangePublisher {
       checking = (async () => {
         do {
           const entry = pending.entries().next().value;
+          checkingEvent = entry?.[1];
           if (!await check() || !active()) { close(); return; }
           if (!entry) return;
           const [key, event] = entry;
-          if (authorizeSession && !await verify(() => authorizeSession(context, event.id))) return;
+          if (authorizeSession) {
+            // One event this subscriber may not see is dropped, never a reason to end its stream:
+            // the stream's own authority is rechecked by `check()` on every pass.
+            let visible = false;
+            try { visible = await Promise.race([Promise.resolve().then(() => active() ? authorizeSession(context, event.id) : false), closedResult]) === true; } catch { /* Fail closed: not delivered. */ }
+            if (!active()) { close(); return; }
+            if (!visible) {
+              if (pending.get(key) === event) {
+                // A denied replacement cannot refresh a change it displaced.
+                if (coalescedDistinctHint) { close(); return; }
+                pending.delete(key);
+              }
+              continue;
+            }
+            // The app permission may have changed while ownership was checked.
+            if (!await check()) return;
+          }
           // Every await adds a cancellation boundary, including successful authority.
           if (!active()) { close(); return; }
-          if (pending.get(key) === event) pending.delete(key);
+          if (pending.get(key) === event) {
+            pending.delete(key);
+            coalescedDistinctHint = false;
+          }
           // Slow readers reconnect/refetch instead of accumulating an unbounded queue.
           if (!controller || (controller.desiredSize ?? 0) <= 0) { close(); return; }
           controller.enqueue(encoder.encode(`event: session-updated\ndata: ${JSON.stringify(event)}\n\n`));
         } while (pending.size && active());
-      })().finally(() => { checking = null; scheduleCheck(); });
+      })().finally(() => { checkingEvent = undefined; checking = null; scheduleCheck(); });
       return checking;
     };
     subscriber = {context, ids: mode === 'collection' ? null : new Set(ids), close, offer(event) {
       if (!active()) { close(); return Promise.resolve(); }
       // Any collection hint causes a full authorized DTO read. Keep only its latest
       // pending hint, so newly created IDs cannot grow an unbounded backlog.
-      pending.set(mode === 'collection' ? 'collection' : event.id, event);
+      const key = mode === 'collection' ? 'collection' : event.id;
+      const queued = pending.get(key);
+      if (mode === 'collection' && queued && queued !== checkingEvent && queued.id !== event.id) {
+        coalescedDistinctHint = true;
+      }
+      pending.set(key, event);
       return drain();
     }};
     this.subscribers.add(subscriber);

@@ -45,6 +45,7 @@ no participant, invitation, chat or safety-action cap is introduced.
 
 OAuth state is expiring, actor/scope-bound and one use; verifiers/grants are encrypted.
 Rotation is serialized per connection and recorded uncertain before the external POST.
+The Zoom token exchange has a ten-second transport deadline, including the response body.
 An explicit invalid-token response to a Zoom read can trigger one refresh and one
 retry. Concurrent reads of the same rejected token share the rotation. The retry
 uses the original account and host and rechecks its target authorization before I/O.

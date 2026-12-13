@@ -48,7 +48,8 @@ export class MainZoomOAuth {
     let response:Response;
     try{response=await this.fetcher('https://zoom.us/oauth/token',{method:'POST',redirect:'error',headers:{
       Authorization:'Basic '+Buffer.from(this.options.clientId+':'+secret).toString('base64'),
-      'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams(parameters).toString()});}
+      'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams(parameters).toString(),
+      signal:AbortSignal.timeout(10_000)});}
     catch{throw new ZoomTransportUncertain();}
     if(!response.ok){if(response.status>=500)throw new ZoomTransportUncertain();throw new ZoomApiError(response.status,
       response.status===429?'provider-backoff':'grant-disconnected',response.headers.get('retry-after')??undefined);}

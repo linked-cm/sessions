@@ -50,6 +50,36 @@ describe('main backend admission and direct operations',()=>{
     const restarted=new MainZoomOAuth(store,options);await expect(restarted.token(ctx,'conn-a')).rejects.toMatchObject({code:'grant-disconnected'});
     expect(fetcher).toHaveBeenCalledTimes(2);
   });
+  it('releases queued OAuth reads at the transport deadline without resending an uncertain refresh',async()=>{
+    const h=mainBinding(),store=new MainGraphZoomGrantStore(h.binding,codec,new SessionProcessCoordinator(),clock);
+    const grant={accessToken:'old',refreshToken:'old-refresh',expiresAt:'2026-11-01T17:00:00Z',scopes:[],accountId:'zoom-a',hostUserId:'host-a'};
+    let state:'ready'|'uncertain'|'disconnected'='ready';
+    vi.spyOn(store,'read').mockImplementation(async()=>({id:'grant-a',version:'v1',state,grant}));
+    vi.spyOn(store,'state').mockImplementation(async(_ctx,_id,next)=>{state=next;});
+    const replace=vi.spyOn(store,'replace').mockResolvedValue();
+    const deadline=new AbortController();
+    let resolveStarted!:(signal:AbortSignal|null|undefined)=>void;
+    const started=new Promise<AbortSignal|null|undefined>(resolve=>{resolveStarted=resolve;});
+    const timeout=vi.spyOn(AbortSignal,'timeout').mockReturnValue(deadline.signal);
+    const fetcher=vi.fn((_url:RequestInfo|URL,options?:RequestInit)=>new Promise<Response>((_resolve,reject)=>{
+      const signal=options?.signal;
+      signal?.addEventListener('abort',()=>reject(signal.reason),{once:true});
+      resolveStarted(signal);
+    }));
+    const oauth=new MainZoomOAuth(store,{clientId:'synthetic-client',clientSecret:'synthetic-secret',
+      registeredRedirectUris:[],stateLifetimeMs:60_000,fetcher,now:clock});
+
+    const first=expect(oauth.token(ctx,'conn-a')).rejects.toMatchObject({name:'ZoomTransportUncertain'});
+    expect(await started).toBe(deadline.signal);
+    const queued=expect(oauth.token(ctx,'conn-a')).rejects.toMatchObject({code:'grant-disconnected'});
+    deadline.abort(new DOMException('Synthetic timeout','TimeoutError'));
+    await Promise.all([first,queued]);
+
+    expect(timeout).toHaveBeenCalledExactlyOnceWith(10_000);
+    expect(state).toBe('uncertain');
+    expect(fetcher).toHaveBeenCalledOnce();
+    expect(replace).not.toHaveBeenCalled();
+  });
   it.each(['accountId','hostUserId'] as const)('refuses a rejected read from the previous Zoom %s before rotating the new grant',async(field)=>{
     const h=mainBinding(),store=new MainGraphZoomGrantStore(h.binding,codec,new SessionProcessCoordinator(),clock);
     const saved={accessToken:'current',refreshToken:'current-refresh',expiresAt:'2026-11-01T17:00:00Z',scopes:[],accountId:'account-a',hostUserId:'host-a'};

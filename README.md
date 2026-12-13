@@ -8,7 +8,7 @@ For a new app, use the main backend entry point `@linked.cm/sessions/backend/mai
 
 ## Build and test
 
-This branch targets Linked Core 3. Run these commands after Calendar 0.2, Notifications and the matching Sessions ontology are published.
+This package targets Linked Core 3. The test suite uses Calendar 0.3. Applications can use Calendar 0.2 or 0.3 with the optional calendar projection.
 
 ```sh
 npm install

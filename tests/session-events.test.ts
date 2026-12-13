@@ -303,3 +303,40 @@ it('review S1: an event a collection subscriber may not see is skipped; its stre
  expect(new TextDecoder().decode((await reader.read()).value)).toBe(frame({...change,id:'visible-2'}));
  events.dispose();expect((await reader.read()).done).toBe(true);expect(vi.getTimerCount()).toBe(0);
 });
+
+it.each([true,false])('rechecks app access after pending ownership resolves (app access %s)',async retained=>{
+ const events=hub(),input=collection(),ownership=deferred<boolean>();
+ const started=deferred<void>();
+ input.authorizeSession.mockImplementation(async()=>{started.resolve();return ownership.promise;});
+ const response=await events.subscribe(input),reader=response.body!.getReader();
+ const read=reader.read(),publishing=events.publish(context,change);
+ await started.promise;
+ input.authorize.mockResolvedValue(retained);
+ ownership.resolve(true);
+ await publishing;
+ const result=await read;
+ if(retained)expect(new TextDecoder().decode(result.value)).toBe(frame());
+ else expect(result).toEqual({done:true,value:undefined});
+ events.dispose();
+});
+
+it.each(['own-latest','denied-latest'])('recovers a displaced authorized change when the latest hint is %s',async last=>{
+ const events=hub(),input=collection(),ownership=deferred<boolean>(),started=deferred<void>();
+ input.authorizeSession.mockImplementation(async(_context,id)=>{
+   if(id==='initial'){started.resolve();return ownership.promise;}
+   return id==='own-pending'||id==='own-latest';
+ });
+ const response=await events.subscribe(input),reader=response.body!.getReader(),read=reader.read();
+ const first=events.publish(context,{...change,id:'initial'});
+ await started.promise;
+ const queued=events.publish(context,{...change,id:'own-pending'});
+ const latest=events.publish(context,{...change,id:last});
+ ownership.resolve(false);
+ await Promise.all([first,queued,latest]);
+ const result=await Promise.race([read,Promise.resolve('still pending' as const)]);
+ if(last==='own-latest'){
+   expect(result).not.toBe('still pending');
+   if(result!=='still pending')expect(new TextDecoder().decode(result.value)).toBe(frame({...change,id:last}));
+ }else expect(result).toEqual({done:true,value:undefined});
+ events.dispose();
+});

@@ -4,7 +4,7 @@ import type {AuthorizedMainContext,SessionOperationStatus,SessionChangePublisher
 import type {ProviderSessionRef,ProviderSnapshot,SessionDraft,SessionEdit,EditScope,SessionProvider} from '../../contracts/provider.js';
 import type {ZoomSettingsV1} from '../../contracts/zoom.js';
 import {SessionCommandResult} from '../../shapes/models.js';
-import {ZoomApiError} from '../providers/zoom/ZoomHttp.js';
+import {ZoomApiError,isMissingZoomMeeting} from '../providers/zoom/ZoomHttp.js';
 import {validateZoomSettings} from '../providers/zoom/validateZoomSettings.js';
 import {ZoomObservedConflict} from '../providers/zoom/ZoomConnector.js';
 import type {RegistrationPrivateCodec} from '../registration/types.js';
@@ -53,7 +53,7 @@ const canonical=(value:unknown):string=>{
 export class MainZoomCommandService extends MainSessionStore {
   private readonly observed=new Map<string,CommandEnvelope>();
   readonly now:()=>Date;
-  constructor(binding:MainSessionBinding,readonly provider:SessionProvider<ZoomSettingsV1>,readonly sync:Pick<MainSessionSyncService,'reconcile'|'applyCancellation'>,
+  constructor(binding:MainSessionBinding,readonly provider:SessionProvider<ZoomSettingsV1>,readonly sync:Pick<MainSessionSyncService,'reconcile'|'applyCancellation'>&Partial<Pick<MainSessionSyncService,'recordMissingMeeting'>>,
     readonly codec:RegistrationPrivateCodec,readonly coordinator:SessionProcessCoordinator,readonly options:MainCommandOptions){super(binding);this.now=options.now??(()=>new Date());}
   private async read(ctx:AuthorizedMainContext,operationId:string,requestedActor=ctx.actorId):Promise<CommandEnvelope|null>{
     if(requestedActor!==ctx.actorId&&ctx.actorId!==this.binding.automationActorId)throw new Error('Command recovery access denied');
@@ -86,7 +86,7 @@ export class MainZoomCommandService extends MainSessionStore {
     if(!connection||connection.health==='disconnected')throw new ZoomApiError(409,'grant-disconnected');
     return envelope.status.state==='processing'?{...envelope.status,state:'uncertain',reason:'provider-outcome-unknown'}:structuredClone(envelope.status);
   }
-  async execute(context:AuthorizedMainContext,operationId:string,input:MainZoomCommand):Promise<SessionOperationStatus>{
+  async execute(context:AuthorizedMainContext,operationId:string,input:MainZoomCommand,projectedRevisionScope?:'series'):Promise<SessionOperationStatus>{
     const command=snapshotZoomInput(input),ctx=await this.admit(context,'write');identifier(operationId);
     if(command.kind==='create')validateZoomSettings(command.draft.providerSettings,true,true);
     else if(command.kind==='update'&&command.edit.providerSettings!==undefined)validateZoomSettings(command.edit.providerSettings,true);
@@ -110,8 +110,11 @@ export class MainZoomCommandService extends MainSessionStore {
       try{
         await this.admit(ctx,'write');
         result=command.kind==='create'?await this.provider.create(ctx,command.draft):command.kind==='update'?
-          await this.provider.update(ctx,command.ref,command.edit):await this.provider.cancel(ctx,command.ref,command.scope);
+          await this.dispatchEdit(ctx,command,projectedRevisionScope):await this.provider.cancel(ctx,command.ref,command.scope);
       }catch(error){
+        if(command.kind!=='create'&&isMissingZoomMeeting(error)){
+          await this.sync.recordMissingMeeting?.(ctx,{connectionId:command.ref.connectionId,providerSessionId:command.ref.providerSessionId},error);
+        }
         envelope.status=error instanceof ZoomObservedConflict?{...envelope.status,state:'failed',code:'conflict'}:
           error instanceof ZoomApiError&&error.status>=400&&error.status<500?{...envelope.status,state:'failed',code:error.status===401?'provider-disconnected':error.status===403?'access-denied':error.status===429?'uncertain-operation':'invalid-input'}:
           {...envelope.status,state:'uncertain',reason:'provider-outcome-unknown'};
@@ -127,8 +130,23 @@ export class MainZoomCommandService extends MainSessionStore {
       return this.project(ctx,envelope,key);
     }));
   }
+  private dispatchEdit(ctx:AuthorizedMainContext,{ref,edit}:Extract<MainZoomCommand,{kind:'update'}>,projectedRevisionScope?:'series'){
+    if(edit.scope!=='occurrence'||projectedRevisionScope!=='series')return this.provider.update(ctx,ref,edit);
+    // Normalize only the provider dispatch, so retrying a stored command keeps its original identity.
+    return this.provider.update(ctx,ref,{...edit,expectedRevisionScope:'series'});
+  }
   private async project(ctx:AuthorizedMainContext,envelope:CommandEnvelope,key:string):Promise<SessionOperationStatus>{
-    if(!envelope.snapshot)throw new Error('Confirmed provider snapshot missing');
+    const snapshot=envelope.snapshot;
+    if(!snapshot)throw new Error('Confirmed provider snapshot missing');
+    const command=envelope.command;
+    if(snapshot.ref.connectionId!==commandConnection(command)||
+      (command.kind!=='create'&&snapshot.ref.providerSessionId!==command.ref.providerSessionId)){
+      delete envelope.snapshot;
+      envelope.status={...envelope.status,state:'uncertain',reason:'provider-outcome-unknown'};
+      this.observed.delete(key);
+      await this.save(ctx,envelope);
+      return structuredClone(envelope.status);
+    }
     // Persist the confirmed provider outcome before projecting local schedule records.
     try{await this.save(ctx,envelope);}
     catch(error){
@@ -138,8 +156,8 @@ export class MainZoomCommandService extends MainSessionStore {
     this.observed.delete(key);
     let result;
     try{result=envelope.command.kind==='cancel'?await this.sync.applyCancellation(ctx,envelope.command.scope==='series'?
-      {connectionId:envelope.command.ref.connectionId,providerSessionId:envelope.command.ref.providerSessionId}:envelope.command.ref,envelope.command.scope,envelope.snapshot):
-      await this.sync.reconcile(ctx,{connectionId:envelope.snapshot.ref.connectionId,providerSessionId:envelope.snapshot.ref.providerSessionId});}
+      {connectionId:envelope.command.ref.connectionId,providerSessionId:envelope.command.ref.providerSessionId}:envelope.command.ref,envelope.command.scope,snapshot):
+      await this.sync.reconcile(ctx,{connectionId:snapshot.ref.connectionId,providerSessionId:snapshot.ref.providerSessionId});}
     catch{return structuredClone(envelope.status);}
     envelope.status=result.state==='mapping-review'?{...envelope.status,state:'mapping-review',sessionId:result.sessionId,
       missingProviderOccurrenceIds:[...result.missingProviderOccurrenceIds]}:

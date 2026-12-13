@@ -86,7 +86,7 @@ export class GraphSessionReminderReader extends MainSessionStore implements Remi
       }
       const syncState=checkpoint[0]?.state??'unknown';
       if(syncState!=='synced')staleOccurrenceIds.push(id);
-      const incomplete=['syncing','retry-needed'].includes(syncState)&&!!checkpoint[0]?.pendingSnapshot;
+      const incomplete=['syncing','retry-needed','provider-missing'].includes(syncState)&&!!checkpoint[0]?.pendingSnapshot;
       if(incomplete){
         const checkpointRow=checkpoint[0]!;
         if(checkpointRow.connection?.id!==session.connection.id||checkpointRow.providerSessionId!==session.providerSessionId)throw new Error('Pending schedule checkpoint binding mismatch');
@@ -161,7 +161,7 @@ export class GraphSessionReminderReader extends MainSessionStore implements Remi
       if(!occurrence||!session||occurrence.revision!==copy.revision||occurrence.state!==copy.state||occurrence.timezone!==copy.timezone||
         occurrence.startUtc.toISOString()!==copy.startUtc||occurrence.endUtc.toISOString()!==copy.endUtc||session.title!==copy.title)return false;
       const checkpoints=await SessionSyncCheckpoint.select(p=>[p.state,p.pendingSnapshot]).where(p=>mainScope(p,ctx).and(p.session.equals({id:sessionId}))).exec(this.binding.dataset);
-      if(checkpoints.length>1||checkpoints.some(row=>(row.state==='syncing'||row.state==='retry-needed')&&row.pendingSnapshot))return false;
+      if(checkpoints.length>1||checkpoints.some(row=>['syncing','retry-needed','provider-missing'].includes(row.state)&&row.pendingSnapshot))return false;
       await this.saveCompleteObservation(ctx,copy);
       return true;
     });

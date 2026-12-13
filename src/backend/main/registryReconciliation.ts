@@ -1,3 +1,4 @@
+import {isMissingZoomMeeting} from '../providers/zoom/ZoomHttp.js';
 import {randomUUID} from 'node:crypto';
 import {Session,SessionOccurrence,SessionConnection,SessionReminderPolicy,SessionReminderAudience,SessionSyncCheckpoint} from '../../shapes/models.js';
 import type {AuthorizedMainContext,SessionChangePublisher} from '../../index.js';
@@ -244,7 +245,7 @@ function readRegistryPolicy(value:unknown):RegistryPolicySnapshot|null {
 
 type RegistryCheckpointSnapshot={
   id:string;organizationId:string;applicationId:string;environmentId:string;branchId:'main';
-  sessionId:string;connectionId:string;providerSessionId:string;state:string;
+  sessionId:string;connectionId:string;providerSessionId:string;state:string;generation:number;
 };
 
 function readRegistryCheckpoint(value:unknown):RegistryCheckpointSnapshot|null {
@@ -257,7 +258,9 @@ function readRegistryCheckpoint(value:unknown):RegistryCheckpointSnapshot|null {
     const connectionId=relationId(Reflect.get(value,'connection'));
     const providerSessionId=text(Reflect.get(value,'providerSessionId'));
     const state=text(Reflect.get(value,'state'));
-    return Object.freeze({...copied,id,sessionId,connectionId,providerSessionId,state});
+    const generation:unknown=Reflect.get(value,'generation')??0;
+    if(typeof generation!=='number'||!Number.isSafeInteger(generation)||generation<0)unavailable();
+    return Object.freeze({...copied,id,sessionId,connectionId,providerSessionId,state,generation});
   }catch{unavailable();}
 }
 
@@ -535,7 +538,7 @@ class RegistryDomainAccess extends MainSessionStore {
       occurrences.push(occurrence);
     }
     occurrences.sort((left,right)=>left.id<right.id?-1:left.id>right.id?1:left.providerOccurrenceId<right.providerOccurrenceId?-1:left.providerOccurrenceId>right.providerOccurrenceId?1:left.startUtc-right.startUtc);
-    let checkpointState:string|undefined;
+    let checkpointState:string|undefined,checkpointGeneration=0;
     if(latest.checkpointId!==undefined){
       const checkpointId=latest.checkpointId;
       this.site='checkpoint-read';
@@ -544,10 +547,11 @@ class RegistryDomainAccess extends MainSessionStore {
       exactScope(checkpoint,current);
       if(checkpoint.id!==checkpointId||checkpoint.sessionId!==this.sessionId||checkpoint.connectionId!==latest.connectionId||checkpoint.providerSessionId!==latest.providerSessionId)unavailable();
       checkpointState=checkpoint.state;
+      checkpointGeneration=checkpoint.generation;
     }
     const connection=await this.connectionOf(current,latest.connectionId);
     const grants=[...new Set(connection.grants)].sort((left,right)=>left<right?-1:left>right?1:0);
-    const fingerprint=JSON.stringify(['provider-registry-domain:v1',current.organizationId,current.applicationId,current.environmentId,'main',latest.id,latest.revision,latest.providerRegistrationMode??null,connection.providerAccountId,latest.providerSessionId,latest.connectionId,audience===null?null:[audience.id,audience.enabled,audience.source,audience.revision],policy===null?null:[policy.revision,policy.enabled],checkpointState??null,occurrences.map(row=>[row.id,row.providerOccurrenceId,row.state,row.revision,row.startUtc,row.endUtc]),grants]);
+    const fingerprint=JSON.stringify(['provider-registry-domain:v1',current.organizationId,current.applicationId,current.environmentId,'main',latest.id,latest.revision,latest.providerRegistrationMode??null,connection.providerAccountId,latest.providerSessionId,latest.connectionId,audience===null?null:[audience.id,audience.enabled,audience.source,audience.revision],policy===null?null:[policy.revision,policy.enabled],checkpointState??null,checkpointGeneration,occurrences.map(row=>[row.id,row.providerOccurrenceId,row.state,row.revision,row.startUtc,row.endUtc]),grants]);
     const snapshot:RegistrySnapshot={sessionId:latest.id,connectionId:latest.connectionId,providerAccountId:connection.providerAccountId,providerSessionId:latest.providerSessionId,sessionRevision:latest.revision,audience,policy,occurrences:Object.freeze(occurrences),fingerprint};
     if(latest.providerRegistrationMode!==undefined)snapshot.providerRegistrationMode=latest.providerRegistrationMode;
     if(checkpointState!==undefined)snapshot.checkpointState=checkpointState;
@@ -761,7 +765,7 @@ export function createMainProviderRegistry(options:ProviderRegistryFactoryOption
     if(audience===null||!audience.enabled||audience.source!=='provider-registry')return diagnostic('setup-required');
     const mode=snapshot.providerRegistrationMode;
     if(mode===undefined||mode==='unsupported:v1')return diagnostic('setup-required');
-    if(snapshot.checkpointState==='syncing'||snapshot.checkpointState==='retry-needed')return audience.health==='projecting'||audience.health==='refreshing'||audience.health==='repair-required'?diagnostic('repair-required'):diagnostic('stale');
+    if(snapshot.checkpointState==='syncing'||snapshot.checkpointState==='retry-needed'||snapshot.checkpointState==='provider-missing')return audience.health==='projecting'||audience.health==='refreshing'||audience.health==='repair-required'?diagnostic('repair-required'):diagnostic('stale');
     if(snapshot.checkpointState!=='synced')return diagnostic('setup-required');
     let clock:unknown;
     try{clock=now();}catch(error){report('snapshot-check',error);unavailable();}
@@ -774,6 +778,7 @@ export function createMainProviderRegistry(options:ProviderRegistryFactoryOption
     catch(error){
       report('provider-read',error);
       if(error instanceof SessionMainAccessError)accessDenied();
+      if(isMissingZoomMeeting(error))return diagnostic('stale');
       if(error instanceof ProviderRegistryUnavailableError){await holdInterruptedRefresh();unavailable();}
       return outage();
     }

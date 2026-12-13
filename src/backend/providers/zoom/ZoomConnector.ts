@@ -3,12 +3,13 @@ import type {RuntimeContext,Page} from '@linked.cm/notifications';
 import {parseInstant,assertTimeZone} from '@linked.cm/notifications/models';
 import type {SessionProvider,ProviderSessionRef,ProviderSnapshot,ProviderOperation,ProviderSessionSummary,
   SessionDraft,SessionEdit,EditScope,ProviderRegistration,ProviderRegistrationInput,ProviderRegistrationRef,
-  ProviderInstanceRef,AttendancePage,RecordingPage,RegistrationState} from '../../../contracts/provider.js';
+  ProviderInstanceRef,AttendancePage,RecordingPage,RegistrationState,SeriesOccurrenceWindow} from '../../../contracts/provider.js';
 import type {ZoomSettingsV1} from './ZoomSettingsV1.js';
 import {ZoomHttp,ZoomApiError,ZoomTransportUncertain,record,text,items,identifier,instancePath,participantInstancePath} from './ZoomHttp.js';
 
 import {normalizeEmail} from '../../registration/values.js';
 import {validateZoomSettings} from './validateZoomSettings.js';
+import {snapshotZoomInput} from './snapshotZoomInput.js';
 
 export class ZoomObservedConflict extends Error {
   constructor(readonly currentRevision:string){super('Zoom session changed; review the current schedule');this.name='ZoomObservedConflict';}
@@ -26,11 +27,15 @@ const safeSettings=(raw:unknown):Readonly<Record<string,unknown>>=>{
 };
 export function zoomSnapshot(ref:ProviderSessionRef,raw:unknown):ProviderSnapshot {
   const meeting=record(raw);
+  if(identifier(meeting.id)!==ref.providerSessionId)throw new TypeError('Zoom returned a different meeting');
   if(![2,3,8].includes(Number(meeting.type)))throw new TypeError('Unsupported Zoom meeting type');
   const occurrences=meeting.occurrences===undefined?[]:items(meeting.occurrences).map(o=>({
     providerOccurrenceId:identifier(o.occurrence_id),startUtc:parseInstant(text(o.start_time)).toISOString(),
     endUtc:end(text(o.start_time),o.duration),cancelled:o.status==='deleted',
   })).sort((a,b)=>a.providerOccurrenceId.localeCompare(b.providerOccurrenceId));
+  if(new Set(occurrences.map(row=>row.providerOccurrenceId)).size!==occurrences.length){
+    throw new TypeError('Zoom returned duplicate occurrence IDs');
+  }
   // No-fixed-time series have no invented start. They require an occurrence chosen
   // by the app before reminders can be scheduled; listing/import discovery still works.
   const start=meeting.start_time===undefined?occurrences.find(o=>!o.cancelled)?.startUtc:text(meeting.start_time);
@@ -42,7 +47,7 @@ export function zoomSnapshot(ref:ProviderSessionRef,raw:unknown):ProviderSnapsho
   const settings={...safeSettings(meeting.settings),meetingType:meeting.type,
     ...(meeting.recurrence?{recurrence:meeting.recurrence}:{})};
   // Join/start URLs, tokens, passcodes and personal registrant fields are never snapshots.
-  const content={ref:{connectionId:ref.connectionId,providerSessionId:identifier(meeting.id),
+  const content={ref:{connectionId:ref.connectionId,providerSessionId:ref.providerSessionId,
     ...(ref.providerOccurrenceId?{providerOccurrenceId:ref.providerOccurrenceId}:{})},common,
     cancelled:meeting.status==='deleted',occurrences,settings};
   return {...content,revision:createHash('sha256').update(JSON.stringify({content,providerSettings:meeting.settings??{}})).digest('hex')};
@@ -82,9 +87,51 @@ function intendedMatches(snapshot:ProviderSnapshot,edit:SessionEdit<ZoomSettings
   for(const key of ['title','description','timezone','kind'] as const)if(common[key]!==undefined&&snapshot.common[key]!==common[key])return false;
   for(const key of ['startUtc','endUtc'] as const)if(common[key]!==undefined&&snapshot.common[key]!==parseInstant(common[key]).toISOString())return false;
   for(const[key,value]of Object.entries(edit.providerSettings?.settings??{}))if(JSON.stringify(privateSettings[key])!==JSON.stringify(value))return false;
-  if(edit.providerSettings?.recurrence && JSON.stringify(snapshot.settings.recurrence)!==JSON.stringify(edit.providerSettings.recurrence))return false;
+  if(edit.providerSettings?.recurrence&&!matchesRecurrence(snapshot.settings.recurrence,edit.providerSettings.recurrence))return false;
   if(edit.providerSettings?.type!==undefined && snapshot.settings.meetingType!==edit.providerSettings.type)return false;
   return true;
+}
+
+function matchesRecurrence(observed:unknown,expected:NonNullable<ZoomSettingsV1['recurrence']>):boolean {
+  if(!observed)return false;
+  const actual=record(observed);
+  return Object.entries(expected).every(([key,value])=>actual[key]===value);
+}
+
+function occurrenceReadbackMatches(snapshot:ProviderSnapshot,edit:SessionEdit<ZoomSettingsV1>,reportedId:unknown):boolean {
+  const id=snapshot.ref.providerOccurrenceId;
+  if(id&&reportedId!==undefined&&identifier(reportedId)!==id)return false;
+  if(!id||!snapshot.occurrences.length)return true;
+  const occurrence=snapshot.occurrences.find(row=>row.providerOccurrenceId===id);
+  return occurrence!==undefined&&!occurrence.cancelled&&
+    (edit.common.startUtc===undefined||occurrence.startUtc===parseInstant(edit.common.startUtc).toISOString())&&
+    (edit.common.endUtc===undefined||occurrence.endUtc===parseInstant(edit.common.endUtc).toISOString());
+}
+
+function occurrenceWindows(windows:readonly SeriesOccurrenceWindow[]):string[] {
+  const ordered=windows.map(({startUtc,endUtc})=>{
+    const start=parseInstant(startUtc),finish=parseInstant(endUtc);
+    if(finish<=start)throw new TypeError('Invalid series occurrence window');
+    return start.toISOString()+'/'+finish.toISOString();
+  }).sort();
+  if(new Set(ordered).size!==ordered.length)throw new TypeError('Duplicate series occurrence window');
+  return ordered;
+}
+
+function changesFixedSeries(before:ProviderSnapshot,edit:SessionEdit<ZoomSettingsV1>):boolean {
+  if(edit.scope!=='series'||Number(edit.providerSettings?.type??before.settings.meetingType)!==8)return false;
+  return (['startUtc','endUtc'] as const).some(field=>{
+    const requested=edit.common[field];
+    return requested!==undefined&&parseInstant(requested).toISOString()!==before.common[field];
+  })||(edit.common.timezone!==undefined&&edit.common.timezone!==before.common.timezone)||
+    (edit.providerSettings?.recurrence!==undefined&&!matchesRecurrence(before.settings.recurrence,edit.providerSettings.recurrence))||
+    Number(before.settings.meetingType)!==8;
+}
+
+function seriesReadbackMatches(snapshot:ProviderSnapshot,expected:readonly string[]):boolean {
+  const active=snapshot.occurrences.filter(row=>!row.cancelled);
+  if(active.length!==expected.length)return false;
+  return occurrenceWindows(active).every((window,index)=>window===expected[index]);
 }
 /** @deprecated Broad backend context until S3 main-only service admission. */
 export class ZoomConnector implements SessionProvider<ZoomSettingsV1,RuntimeContext> {
@@ -121,25 +168,46 @@ export class ZoomConnector implements SessionProvider<ZoomSettingsV1,RuntimeCont
       return {state:'confirmed',value:zoomSnapshot(ref,raw)};
     }catch(error){if(created||error instanceof ZoomTransportUncertain)return {state:'uncertain',operationId:randomUUID()};throw error;}
   }
-  async update(ctx:RuntimeContext,ref:ProviderSessionRef,edit:SessionEdit<ZoomSettingsV1>):Promise<ProviderOperation<ProviderSnapshot>> {
+  async update(ctx:RuntimeContext,ref:ProviderSessionRef,input:SessionEdit<ZoomSettingsV1>):Promise<ProviderOperation<ProviderSnapshot>> {
+    const edit=snapshotZoomInput(input);
     if(edit.scope==='occurrence'&&!ref.providerOccurrenceId)throw new TypeError('Occurrence edit requires the provider occurrence ID');
-    const target=edit.scope==='series'?{connectionId:ref.connectionId,providerSessionId:ref.providerSessionId}:ref;
-    const before=await this.read(ctx,target);
-    if(before.revision!==edit.expectedRevision)throw new ZoomObservedConflict(before.revision);
+    if(edit.expectedRevisionScope!==undefined&&edit.expectedRevisionScope!=='series')throw new TypeError('Invalid expected revision scope');
+    const series:ProviderSessionRef={connectionId:ref.connectionId,providerSessionId:ref.providerSessionId};
+    const seriesRevisionForOccurrence=edit.scope==='occurrence'&&edit.expectedRevisionScope==='series';
+    const before=await this.read(ctx,edit.scope==='series'||seriesRevisionForOccurrence?series:ref);
+    if(before.cancelled||before.revision!==edit.expectedRevision)throw new ZoomObservedConflict(before.revision);
+    // A projection without dates also uses "single" for an incomplete recurring response.
+    const oneOff=seriesRevisionForOccurrence&&ref.providerOccurrenceId==='single'&&
+      Number(before.settings.meetingType)===2&&!before.occurrences.length&&!before.cancelled;
+    if(seriesRevisionForOccurrence&&!oneOff&&!before.occurrences.some(occurrence=>
+      occurrence.providerOccurrenceId===ref.providerOccurrenceId&&!occurrence.cancelled))throw new ZoomObservedConflict(before.revision);
+    const target=edit.scope==='series'||oneOff?series:ref;
     const body=writeFields(edit.common,edit.providerSettings);
-    if(edit.scope==='occurrence'&&(body.topic!==undefined||body.recurrence!==undefined||body.type!==undefined)) {
+    if(target.providerOccurrenceId&&(body.topic!==undefined||body.recurrence!==undefined||body.type!==undefined)) {
       throw new TypeError('Zoom occurrence edit does not support series title or recurrence changes');
     }
+    const changesSchedule=changesFixedSeries(before,edit);
+    if(changesSchedule&&(!Array.isArray(edit.expectedOccurrences)||!edit.expectedOccurrences.length)){
+      throw new TypeError('A fixed-time series edit requires all expected occurrence windows');
+    }
+    if(edit.expectedOccurrences!==undefined&&(!changesSchedule||!Array.isArray(edit.expectedOccurrences))){
+      throw new TypeError('Expected occurrence windows require a fixed-time series schedule edit');
+    }
+    const expected=edit.expectedOccurrences===undefined?undefined:occurrenceWindows(edit.expectedOccurrences);
     let updated=false;
     try {
       await this.http.request(ctx,ref.connectionId,query('/meetings/'+encodeURIComponent(ref.providerSessionId),{
-        occurrence_id:edit.scope==='occurrence'?ref.providerOccurrenceId:undefined,
+        occurrence_id:target.providerOccurrenceId,
       }),'PATCH',body);
       updated=true;
       const raw=record(await this.http.request(ctx,target.connectionId,query('/meetings/'+encodeURIComponent(target.providerSessionId),{
         occurrence_id:target.providerOccurrenceId,show_previous_occurrences:'true',
       })));
       const after=zoomSnapshot(target,raw);
+      if(after.cancelled||!occurrenceReadbackMatches(after,edit,raw.occurrence_id)){
+        return {state:'uncertain',operationId:randomUUID()};
+      }
+      if(expected&&!seriesReadbackMatches(after,expected))return {state:'uncertain',operationId:randomUUID()};
       if(!intendedMatches(after,edit,raw.settings?record(raw.settings):{}))throw new ZoomObservedConflict(after.revision);
       return {state:'confirmed',value:after};
     }catch(error){

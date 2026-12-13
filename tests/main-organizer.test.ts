@@ -1,6 +1,7 @@
 import {afterEach,describe,expect,it,vi} from 'vitest';
 import {MainSessionOrganizerService,type MainOrganizerOptions} from '../src/backend/main/organizer.js';
 import {createMainZoomServices} from '../src/backend/main/composition.js';
+import {inputDto} from '../src/backend/host/dto.js';
 import {MainReminderPolicyStore,ReminderSettingsConflictError,ReminderSettingsUnavailableError,type ReminderPolicyWrite} from '../src/backend/main/reminderPolicies.js';
 import {Session,SessionConnection,SessionOccurrence,SessionRegistration,SessionReminderAudience,SessionReminderPolicy,SessionSyncCheckpoint} from '../src/shapes/models.js';
 import type {AuthorizedMainContext,SessionOperationStatus} from '../src/index.js';
@@ -92,17 +93,45 @@ describe('main-only organizer DTO methods',()=>{
 
 
 describe('S1a retained organizer business boundaries',()=>{
+  it('validates and forwards all expected occurrence windows with the selected series scope',async()=>{
+    const f=fixture();
+    selectRows(SessionConnection,()=>[connection]);
+    selectRows(SessionOccurrence,()=>[{id:'occ-a',session:{id:'session-a'},providerOccurrenceId:'provider-occ'}]);
+    selectRows(Session,()=>[{id:'session-a',connection:{id:'conn-a'},providerSessionId:'123'}]);
+    const expectedOccurrences=[
+      {startUtc:'2026-11-01T19:00:00.000Z',endUtc:'2026-11-01T20:00:00.000Z'},
+      {startUtc:'2026-11-08T19:00:00.000Z',endUtc:'2026-11-08T20:00:00.000Z'},
+    ];
+    const request={operationId:'op-a',occurrenceId:'occ-a',expectedRevision:'r1',scope:'series' as const,
+      common:{startUtc:expectedOccurrences[0]!.startUtc},expectedOccurrences};
+    expect(()=>inputDto('organizer.updateSettings',{...request,expectedOccurrences:[{...expectedOccurrences[0],raw:secret}]},ctx.applicationId)).toThrow();
+    expect(f.commands.execute).not.toHaveBeenCalled();
+    expect(inputDto('organizer.updateSettings',request,ctx.applicationId).body).toEqual(request);
+    await f.service.updateSettings(ctx,request);
+    expect(f.commands.execute).toHaveBeenCalledExactlyOnceWith(ctx,'op-a',{
+      kind:'update',ref:{connectionId:'conn-a',providerSessionId:'123'},
+      edit:{scope:'series',expectedRevision:'r1',common:request.common,expectedOccurrences},
+    },'series');
+  });
   it('import returns only safe confirmed status and routes exact occurrence versus series edits',async()=>{
     const f=fixture();selectRows(SessionConnection,()=>[connection]);
     f.sync.reconcile.mockResolvedValueOnce({state:'synced',sessionId:'session-a',revision:'r1',privateProvider:secret} as never);
     const result=await f.service.importSession(ctx,{operationId:'op-a',connectionId:'conn-a',providerSessionId:'123'});
     expect(result).toEqual(status);expect(JSON.stringify(result)).not.toContain(secret);
-    selectRows(SessionOccurrence,()=>[{id:'occ-a',session:{id:'session-a'},providerOccurrenceId:'provider-occ'}]);
+    let providerOccurrenceId='provider-occ';
+    selectRows(SessionOccurrence,()=>[{id:'occ-a',session:{id:'session-a'},providerOccurrenceId}]);
     selectRows(Session,()=>[{id:'session-a',connection:{id:'conn-a'},providerSessionId:'123'}]);
     for(const scope of ['occurrence','series'] as const){
       await f.service.updateSettings(ctx,{operationId:'op-a',occurrenceId:'occ-a',expectedRevision:'r1',scope,common:{title:'Updated'}});
-      expect(f.commands.execute).toHaveBeenLastCalledWith(ctx,'op-a',{kind:'update',ref:{connectionId:'conn-a',providerSessionId:'123',...(scope==='occurrence'?{providerOccurrenceId:'provider-occ'}:{})},edit:{scope,expectedRevision:'r1',common:{title:'Updated'}}});
+      expect(f.commands.execute).toHaveBeenLastCalledWith(ctx,'op-a',{kind:'update',ref:{connectionId:'conn-a',providerSessionId:'123',...(scope==='occurrence'?{providerOccurrenceId:'provider-occ'}:{})},edit:{scope,expectedRevision:'r1',common:{title:'Updated'}}},'series');
     }
+    providerOccurrenceId='single';
+    f.commands.execute.mockResolvedValueOnce({...status,operationId:'op-single',raw:{token:secret}});
+    await f.service.updateSettings(ctx,{operationId:'op-single',occurrenceId:'occ-a',expectedRevision:'r1',scope:'occurrence',common:{title:'Updated'}});
+    expect(f.commands.execute).toHaveBeenLastCalledWith(ctx,'op-single',{
+      kind:'update',ref:{connectionId:'conn-a',providerSessionId:'123',providerOccurrenceId:'single'},
+      edit:{scope:'occurrence',expectedRevision:'r1',common:{title:'Updated'}},
+    },'series');
     expect(f.provider.update).not.toHaveBeenCalled();
   });
   it('missing, foreign-provider and ungranted connections refuse effects with a granted positive control',async()=>{

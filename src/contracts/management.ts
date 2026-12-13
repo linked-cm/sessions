@@ -1,6 +1,6 @@
 import type {Page, RuntimeContext} from '@linked.cm/notifications';
 import type {AuthorizedMainContext} from './runtime.js';
-import type {CommonSessionData, EditScope, ProviderSessionSummary} from './provider.js';
+import type {CommonSessionData, EditScope, ProviderSessionSummary, SeriesOccurrenceWindow} from './provider.js';
 import type {SessionErrorCode} from './sessions.js';
 import type {OrganizerZoomSettings} from './zoom.js';
 
@@ -72,7 +72,9 @@ export interface SessionOrganizerAPI {
   listImportable(ctx: AuthorizedMainContext, input: {connectionId: string; cursor?: string}): Promise<Page<ProviderSessionSummary>>;
   importSession(ctx: AuthorizedMainContext, input: {operationId: string; connectionId: string; providerSessionId: string}): Promise<SessionOperationStatus>;
   createSession(ctx: AuthorizedMainContext, input: {operationId: string; connectionId: string; common: CommonSessionData; providerSettings: OrganizerZoomSettings}): Promise<SessionOperationStatus>;
-  updateSettings(ctx: AuthorizedMainContext, input: {operationId: string; occurrenceId: string; expectedRevision: string; scope: EditScope; common?: Partial<CommonSessionData>; providerSettings?: Partial<OrganizerZoomSettings>}): Promise<SessionOperationStatus>;
+  updateSettings(ctx: AuthorizedMainContext, input: {operationId: string; occurrenceId: string; expectedRevision: string; scope: EditScope;
+    common?: Partial<CommonSessionData>; providerSettings?: Partial<OrganizerZoomSettings>;
+    expectedOccurrences?: readonly SeriesOccurrenceWindow[]}): Promise<SessionOperationStatus>;
   commandStatus(ctx: AuthorizedMainContext, input: {operationId: string}): Promise<SessionOperationStatus>;
   connectionGrants(ctx: AuthorizedMainContext, input: {connectionId: string; grantedApplicationIds: readonly string[]}): Promise<{id: string; grantedApplicationIds: readonly string[]}>;
   preview(ctx: AuthorizedMainContext, input: {occurrenceId: string}): Promise<SessionDeliveryPreview>;

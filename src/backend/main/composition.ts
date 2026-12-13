@@ -3,6 +3,7 @@ import {ZoomPrivateCodec,type ZoomPrivateKeyring} from '../providers/zoom/ZoomPr
 import {SessionProcessCoordinator,type MainSessionBinding} from './context.js';
 import {MainGraphZoomGrantStore} from './grants.js';
 import {MainZoomOAuth,type MainZoomOAuthOptions} from './oauth.js';
+import {isMissingZoomMeeting} from '../providers/zoom/ZoomHttp.js';
 import {MainZoomConnector,type MainProviderOperation,type MainProviderTarget} from './provider.js';
 import {MainSessionSyncService} from './sync.js';
 import {MainZoomCommandService} from './commands.js';
@@ -42,9 +43,19 @@ export function createMainZoomServices(options:MainZoomServicesOptions){
   const runAutomation=typeof automation.runAutomation==='function'?automation.runAutomation.bind(automation):undefined;
   if(options.providerRegistry!==undefined&&automation.enabled===true&&runAutomation===undefined)throw new ProviderRegistrySetupRequiredError();
   const authorizeRegistry=async(ctx:AuthorizedMainContext):Promise<void>=>{await options.authorizeOrganizer(ctx,'reconcileProviderRegistrants');};
-  const registryBase={...(diagnostic?{onProviderRegistryDiagnostic:diagnostic}:{}),binding:options.binding,codec,coordinator,provider,publisher:options.publisher,managementEnabled:options.managementEnabled,authorizeOrganizer:authorizeRegistry,now,...(runAutomation?{automation:{context:automation.context,runAutomation}}:{}),};
-  const providerRegistry=options.providerRegistry===undefined?createMainProviderRegistry({...registryBase,...(options.registryRouting!==undefined?{routing:options.registryRouting}:{})}):createMainProviderRegistry({...registryBase,configuration:{locale:configuredLocale(options.providerRegistry),allSeriesRegistrants:options.providerRegistry.allSeriesRegistrants===true},routing:requiredRouting(options.registryRouting)});
   const sync=new MainSessionSyncService(options.binding,provider,coordinator,{auditMs:options.automation.auditLoopMs,publisher:options.publisher,now});
+  const registryProvider={
+    listRegistrants:provider.listRegistrants.bind(provider),
+    read:async(...args:Parameters<MainZoomConnector['read']>)=>{
+      try{return await provider.read(...args);}
+      catch(error){
+        if(isMissingZoomMeeting(error))await sync.recordMissingMeeting(...args,error);
+        throw error;
+      }
+    },
+  };
+  const registryBase={...(diagnostic?{onProviderRegistryDiagnostic:diagnostic}:{}),binding:options.binding,codec,coordinator,provider:registryProvider,publisher:options.publisher,managementEnabled:options.managementEnabled,authorizeOrganizer:authorizeRegistry,now,...(runAutomation?{automation:{context:automation.context,runAutomation}}:{}),};
+  const providerRegistry=options.providerRegistry===undefined?createMainProviderRegistry({...registryBase,...(options.registryRouting!==undefined?{routing:options.registryRouting}:{})}):createMainProviderRegistry({...registryBase,configuration:{locale:configuredLocale(options.providerRegistry),allSeriesRegistrants:options.providerRegistry.allSeriesRegistrants===true},routing:requiredRouting(options.registryRouting)});
   const commands=new MainZoomCommandService(options.binding,provider,sync,codec,coordinator,{publisher:options.publisher,now});
   const repository=new MainGraphRegistrationRepository(options.binding,codec,coordinator,now);
   const registration=new MainRegistrationService({...options.registration,binding:options.binding,coordinator,publisher:options.publisher,repository,provider,codec,now});

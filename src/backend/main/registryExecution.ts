@@ -516,7 +516,7 @@ class RegistryReminderBatch{
           const prior=group.observations.find(value=>value.occurrenceId===occurrence.id);
           const observation=prior?scheduleObservation(prior):undefined;
           if(observation)observations.push(observation);
-          const incomplete=group.checkpoint?.state==='syncing'||group.checkpoint?.state==='retry-needed';
+          const incomplete=checkpointState==='syncing'||checkpointState==='retry-needed'||checkpointState==='provider-missing'&&!!group.checkpoint?.pendingSnapshot;
           if(incomplete&&group.checkpoint?.pendingSnapshot!==undefined&&group.checkpoint.pendingSnapshot.trim().length>0){
             let pending:ReturnType<typeof parseAcceptedPendingSnapshot>;
             try{pending=parseAcceptedPendingSnapshot(group.checkpoint.pendingSnapshot,{connectionId:session.connectionId,providerSessionId:session.providerSessionId});}catch{unavailable();}

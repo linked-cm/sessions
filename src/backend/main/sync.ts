@@ -3,16 +3,17 @@ import {parseAcceptedPendingSnapshot} from './pendingSnapshot.js';
 import {scopeFields,parseInstant} from '@linked.cm/notifications/models';
 import type {AuthorizedMainContext,SessionChangePublisher} from '../../index.js';
 import type {ProviderSessionRef,ProviderSnapshot,SessionProvider} from '../../contracts/provider.js';
-import {Session,SessionOccurrence,SessionSyncCheckpoint} from '../../shapes/models.js';
+import {Session,SessionOccurrence,SessionReminderAudience,SessionSyncCheckpoint} from '../../shapes/models.js';
 import {unpreparedReminderGeneration} from './occurrenceReminders.js';
 import {deriveProviderRegistrationMode} from './registryCoverage.js';
 import {MainSessionStore,SessionProcessCoordinator,mainScope,sessionSchedulePath,identifier,type MainSessionBinding} from './context.js';
-import {ZoomApiError} from '../providers/zoom/ZoomHttp.js';
+import {ZoomApiError,isMissingZoomMeeting} from '../providers/zoom/ZoomHttp.js';
 
 export type MainSyncResult={state:'synced';sessionId:string;revision:string}|
   {state:'mapping-review';sessionId:string;missingProviderOccurrenceIds:string[]};
 export interface MainSyncOptions {auditMs:number;publisher:SessionChangePublisher;now?:()=>Date}
 interface Change {id:string;revision?:string}
+interface ProjectionOptions {accepted?:boolean;providerMissing:boolean}
 
 /** Capture plain caller data before admission/queue awaits; reject accessors without evaluating them. */
 function submitted<T>(value:T):T {
@@ -84,22 +85,54 @@ export class MainSessionSyncService extends MainSessionStore {
       let snapshot:ProviderSnapshot;
       try{snapshot=await this.provider.read(ctx,ref);}
       catch(error){
-        let next=this.now().getTime()+this.options.auditMs;
-        if(error instanceof ZoomApiError&&error.retryAfter){const numeric=Number(error.retryAfter),retry=Number.isFinite(numeric)&&numeric>=0?
-          this.now().getTime()+numeric*1000:Date.parse(error.retryAfter);if(Number.isFinite(retry))next=Math.max(next,retry);}
-        await this.graph(ctx,ref,async()=>{
-          const {sessionId,checkpointId}=this.ids(ctx,ref),scope=scopeFields(ctx);
-          await SessionSyncCheckpoint.create({...scope,connection:{id:ref.connectionId},session:{id:sessionId},providerSessionId:ref.providerSessionId}).withId(checkpointId).exec(this.binding.dataset);
-          // Preserve pendingSnapshot: empty means a coherent last complete projection;
-          // nonempty means a prior local projection may still be incomplete.
-          const current=await SessionSyncCheckpoint.selectAll().where(p=>p.equals({id:checkpointId}).and(mainScope(p,ctx))).one().exec(this.binding.dataset);
-          await SessionSyncCheckpoint.update({state:current?.state==='mapping-review'?'mapping-review':'retry-needed',nextAuditAt:new Date(next)})
-            .where(p=>p.equals({id:checkpointId}).and(mainScope(p,ctx))).exec(this.binding.dataset);
-          changes.push({id:sessionId});
-        });
+        await this.recordFailedRead(ctx,ref,error,changes);
         throw error;
       }
-      return this.graph(ctx,ref,()=>this.commitUnlocked(ctx,ref,snapshot,changes));
+      return this.graph(ctx,ref,()=>this.commitUnlocked(ctx,ref,snapshot,changes,'provider-read'));
+    });
+  }
+  /** Persist a missing-meeting result from another admitted provider operation. */
+  async recordMissingMeeting(context:AuthorizedMainContext,reference:ProviderSessionRef,error:ZoomApiError):Promise<void>{
+    if(!isMissingZoomMeeting(error))throw new TypeError('Zoom missing-meeting response required');
+    const ref=submittedRef(reference);
+    if(ref.providerOccurrenceId)throw new TypeError('Expected a whole meeting lookup');
+    const ctx=await this.admit(context,'write');
+    await this.serialized(ctx,ref,changes=>this.recordFailedRead(ctx,ref,error,changes));
+  }
+  private async recordFailedRead(ctx:AuthorizedMainContext,ref:ProviderSessionRef,error:unknown,changes:Change[]):Promise<void>{
+    let next=this.now().getTime()+this.options.auditMs;
+    if(error instanceof ZoomApiError&&error.retryAfter){const numeric=Number(error.retryAfter),retry=Number.isFinite(numeric)&&numeric>=0?
+      this.now().getTime()+numeric*1000:Date.parse(error.retryAfter);if(Number.isFinite(retry))next=Math.max(next,retry);}
+    await this.graph(ctx,ref,async()=>{
+      const {sessionId,checkpointId}=this.ids(ctx,ref),scope=scopeFields(ctx);
+      await SessionSyncCheckpoint.create({...scope,connection:{id:ref.connectionId},session:{id:sessionId},providerSessionId:ref.providerSessionId}).withId(checkpointId).exec(this.binding.dataset);
+      // Preserve pendingSnapshot: empty means a coherent last complete projection;
+      // nonempty means a prior local projection may still be incomplete.
+      const readCheckpoint=()=>SessionSyncCheckpoint.selectAll()
+        .where(p=>p.equals({id:checkpointId}).and(mainScope(p,ctx))).one().exec(this.binding.dataset);
+      const current=await readCheckpoint();
+      const providerMissing=isMissingZoomMeeting(error)||current?.state==='provider-missing';
+      const state=providerMissing?'provider-missing':current?.state==='mapping-review'?'mapping-review':'retry-needed';
+      // Invalidate roster reads that began before a missing-and-restored cycle.
+      const generation=providerMissing&&current?.state!=='provider-missing'?(current?.generation??0)+1:undefined;
+      if(generation!==undefined&&(!Number.isSafeInteger(generation)||generation<1))throw new Error('Invalid sync checkpoint generation');
+      // Mapping proposals have not been accepted and cannot be used to recover a deleted meeting.
+      const discardProposal=providerMissing&&current?.state==='mapping-review';
+      const writeCheckpoint=()=>SessionSyncCheckpoint.update({state,nextAuditAt:new Date(next),
+        ...(discardProposal?{pendingSnapshot:''}:{}),...(generation===undefined?{}:{generation})})
+        .where(p=>p.equals({id:checkpointId}).and(mainScope(p,ctx))).exec(this.binding.dataset);
+      const confirmedMissingHold=async()=>{
+        const saved=await readCheckpoint();
+        return saved?.state==='provider-missing'&&saved.connection?.id===ref.connectionId&&saved.session?.id===sessionId&&
+          saved.providerSessionId===ref.providerSessionId&&(!discardProposal||!saved.pendingSnapshot)&&
+          (generation===undefined||saved.generation===generation);
+      };
+      await writeCheckpoint();
+      if(providerMissing&&!await confirmedMissingHold()){
+        await writeCheckpoint();
+        if(!await confirmedMissingHold())throw new Error('Zoom missing-meeting hold could not be confirmed');
+      }
+      changes.push({id:sessionId});
     });
   }
   /** Also repairs a locally failed projection of a provider mutation already confirmed. */
@@ -108,7 +141,7 @@ export class MainSessionSyncService extends MainSessionStore {
     const ctx=await this.admit(context,'write');
     return this.serialized(ctx,copy.ref,async changes=>{
       if(!await this.connection(ctx,copy.ref.connectionId))throw new Error('Connection not granted');
-      return this.graph(ctx,copy.ref,()=>this.commitUnlocked(ctx,copy.ref,copy,changes));
+      return this.graph(ctx,copy.ref,()=>this.commitUnlocked(ctx,copy.ref,copy,changes,'confirmed-snapshot'));
     });
   }
   /** An acknowledged DELETE is positive cancellation evidence; a later 404 alone is not. */
@@ -125,20 +158,20 @@ export class MainSessionSyncService extends MainSessionStore {
     return this.serialized(ctx,series,async changes=>{
       if(!await this.connection(ctx,ref.connectionId))throw new Error('Connection not granted');
       return this.graph(ctx,series,async()=>{
-        if(scope==='series')return this.commitUnlocked(ctx,series,{...snapshot,ref:series},changes);
+        if(scope==='series')return this.commitUnlocked(ctx,series,{...snapshot,ref:series},changes,'confirmed-cancellation');
         const local:Change[]=[];
         // A target-only delta cannot certify earlier partial peer/title writes as coherent.
-        await this.repairAcceptedProjectionUnlocked(ctx,series,local);
-        const result=await this.cancelOccurrenceUnlocked(ctx,ref,snapshot,local);
+        const providerMissing=await this.repairAcceptedProjectionUnlocked(ctx,series,local);
+        const result=await this.cancelOccurrenceUnlocked(ctx,ref,snapshot,local,providerMissing);
         changes.push(...local);return result;
       });
     });
   }
   /** Caller owns the schedule boundary; acknowledged snapshot uses the existing ProviderSnapshot encoding. */
-  private async cancelOccurrenceUnlocked(ctx:AuthorizedMainContext,ref:ProviderSessionRef,snapshot:ProviderSnapshot,changes:Change[]):Promise<MainSyncResult>{
+  private async cancelOccurrenceUnlocked(ctx:AuthorizedMainContext,ref:ProviderSessionRef,snapshot:ProviderSnapshot,changes:Change[],providerMissing:boolean):Promise<MainSyncResult>{
     const series={connectionId:ref.connectionId,providerSessionId:ref.providerSessionId},{sessionId,checkpointId}=this.ids(ctx,series),s=scopeFields(ctx);
     await SessionSyncCheckpoint.create({...s,connection:{id:ref.connectionId},session:{id:sessionId},providerSessionId:ref.providerSessionId}).withId(checkpointId).exec(this.binding.dataset);
-    await SessionSyncCheckpoint.update({state:'syncing',pendingSnapshot:JSON.stringify(snapshot)})
+    await SessionSyncCheckpoint.update({state:providerMissing?'provider-missing':'syncing',pendingSnapshot:JSON.stringify(snapshot)})
       .where(p=>p.equals({id:checkpointId}).and(mainScope(p,ctx))).exec(this.binding.dataset);
     try{
       await Session.create({...s,connection:{id:ref.connectionId},providerSessionId:ref.providerSessionId,syncCheckpoint:{id:checkpointId}}).withId(sessionId).exec(this.binding.dataset);
@@ -153,16 +186,16 @@ export class MainSessionSyncService extends MainSessionStore {
         .where(p=>p.equals({id}).and(mainScope(p,ctx))).exec(this.binding.dataset);
       await Session.update({revision:snapshot.revision}).where(p=>p.equals({id:sessionId}).and(mainScope(p,ctx))).exec(this.binding.dataset);
       // Projection is coherent, but remaining series truth still needs its normal audit.
-      await SessionSyncCheckpoint.update({state:'retry-needed',pendingSnapshot:'',nextAuditAt:this.now()})
+      await SessionSyncCheckpoint.update({state:providerMissing?'provider-missing':'retry-needed',pendingSnapshot:'',nextAuditAt:this.now()})
         .where(p=>p.equals({id:checkpointId}).and(mainScope(p,ctx))).exec(this.binding.dataset);
       changes.push({id:sessionId,revision:snapshot.revision});
       return {state:'synced',sessionId,revision:snapshot.revision};
-    }catch(error){await this.failedProjectionUnlocked(ctx,checkpointId);throw error;}
+    }catch(error){await this.failedProjectionUnlocked(ctx,checkpointId,providerMissing);throw error;}
   }
   /** Every projection/delta repairs accepted incomplete work before replacing its evidence.
    * The caller buffers changes until its complete requested operation succeeds.
    */
-  private async repairAcceptedProjectionUnlocked(ctx:AuthorizedMainContext,ref:ProviderSessionRef,changes:Change[]):Promise<void>{
+  private async repairAcceptedProjectionUnlocked(ctx:AuthorizedMainContext,ref:ProviderSessionRef,changes:Change[],acceptMissingRecovery=true):Promise<boolean>{
     const {checkpointId}=this.ids(ctx,ref);
     let checkpoint=await SessionSyncCheckpoint.selectAll().where(p=>p.equals({id:checkpointId}).and(mainScope(p,ctx))).one().exec(this.binding.dataset);
     if(checkpoint?.state==='syncing'&&checkpoint.pendingSnapshot){
@@ -175,28 +208,32 @@ export class MainSessionSyncService extends MainSessionStore {
       checkpoint=await SessionSyncCheckpoint.selectAll().where(p=>p.equals({id:checkpointId}).and(mainScope(p,ctx))).one().exec(this.binding.dataset);
       if(checkpoint?.state!=='retry-needed'||checkpoint.pendingSnapshot!==original)throw new Error('Interrupted projection transition unconfirmed');
     }
-    if(checkpoint?.state==='retry-needed'&&checkpoint.pendingSnapshot){
+    const providerMissing=checkpoint?.state==='provider-missing';
+    if(providerMissing&&!acceptMissingRecovery)throw new ZoomApiError(404,'meeting-not-found');
+    if(checkpoint&&(checkpoint.state==='retry-needed'||providerMissing)&&checkpoint.pendingSnapshot){
       if(checkpoint.connection.id!==ref.connectionId||checkpoint.providerSessionId!==ref.providerSessionId)throw new Error('Pending projection checkpoint binding invalid');
       const pending=parseAcceptedPendingSnapshot(checkpoint.pendingSnapshot,ref);
       try{
-        if(pending.cancelled&&pending.ref.providerOccurrenceId)await this.cancelOccurrenceUnlocked(ctx,pending.ref,pending,changes);
-        else await this.projectUnlocked(ctx,{connectionId:ref.connectionId,providerSessionId:ref.providerSessionId},pending,changes,true);
+        if(pending.cancelled&&pending.ref.providerOccurrenceId)await this.cancelOccurrenceUnlocked(ctx,pending.ref,pending,changes,providerMissing);
+        else await this.projectUnlocked(ctx,{connectionId:ref.connectionId,providerSessionId:ref.providerSessionId},pending,changes,{accepted:true,providerMissing});
       }catch(error){
-        try{await SessionSyncCheckpoint.update({state:'retry-needed',pendingSnapshot:checkpoint.pendingSnapshot})
+        try{await SessionSyncCheckpoint.update({state:providerMissing?'provider-missing':'retry-needed',pendingSnapshot:checkpoint.pendingSnapshot})
           .where(p=>p.equals({id:checkpointId}).and(mainScope(p,ctx))).exec(this.binding.dataset);}catch{/* Preserve original repair failure. */}
         throw error;
       }
     }
+    return providerMissing;
   }
   /** Complete accepted repair and current proposal together; readers cannot see intermediate state. */
-  private async commitUnlocked(ctx:AuthorizedMainContext,ref:ProviderSessionRef,snapshot:ProviderSnapshot,changes:Change[]):Promise<MainSyncResult>{
+  private async commitUnlocked(ctx:AuthorizedMainContext,ref:ProviderSessionRef,snapshot:ProviderSnapshot,changes:Change[],
+    evidence:'provider-read'|'confirmed-snapshot'|'confirmed-cancellation'):Promise<MainSyncResult>{
     const local:Change[]=[];
-    await this.repairAcceptedProjectionUnlocked(ctx,ref,local);
-    const result=await this.projectUnlocked(ctx,ref,snapshot,local);
+    const providerMissing=await this.repairAcceptedProjectionUnlocked(ctx,ref,local,evidence!=='confirmed-snapshot');
+    const result=await this.projectUnlocked(ctx,ref,snapshot,local,{providerMissing});
     changes.push(...local);return result;
   }
   /** Caller owns the schedule boundary. accepted=true applies only to a validated incomplete projection. */
-  private async projectUnlocked(ctx:AuthorizedMainContext,ref:ProviderSessionRef,snapshot:ProviderSnapshot,changes:Change[],accepted=false):Promise<MainSyncResult>{
+  private async projectUnlocked(ctx:AuthorizedMainContext,ref:ProviderSessionRef,snapshot:ProviderSnapshot,changes:Change[],{accepted=false,providerMissing}:ProjectionOptions):Promise<MainSyncResult>{
     if(snapshot.ref.connectionId!==ref.connectionId||snapshot.ref.providerSessionId!==ref.providerSessionId)throw new Error('Provider snapshot scope mismatch');
     const {sessionId,checkpointId}=this.ids(ctx,ref),scope=scopeFields(ctx);
     const existing=await SessionOccurrence.selectAll().where(p=>p.session.equals({id:sessionId}).and(mainScope(p,ctx))).exec(this.binding.dataset);
@@ -214,7 +251,7 @@ export class MainSessionSyncService extends MainSessionStore {
       changes.push({id:sessionId});
       return {state:'mapping-review',sessionId,missingProviderOccurrenceIds:missing.map(value=>value.providerOccurrenceId)};
     }
-    await SessionSyncCheckpoint.update({state:'syncing',pendingSnapshot:JSON.stringify(snapshot)})
+    await SessionSyncCheckpoint.update({state:providerMissing?'provider-missing':'syncing',pendingSnapshot:JSON.stringify(snapshot)})
       .where(p=>p.equals({id:checkpointId}).and(mainScope(p,ctx))).exec(this.binding.dataset);
     try{
       await Session.create({...scope,connection:{id:ref.connectionId},providerSessionId:ref.providerSessionId,syncCheckpoint:{id:checkpointId}})
@@ -236,14 +273,27 @@ export class MainSessionSyncService extends MainSessionStore {
         .where(p=>p.equals({id:sessionId}).and(mainScope(p,ctx))).exec(this.binding.dataset);
       const projected=await Session.selectAll().where(p=>p.equals({id:sessionId}).and(mainScope(p,ctx))).one().exec(this.binding.dataset);
       confirmProjectedMode(projected,{sessionId,organizationId:ctx.organizationId,applicationId:ctx.applicationId,environmentId:ctx.environmentId,connectionId:ref.connectionId,providerSessionId:ref.providerSessionId,revision:snapshot.revision,mode:providerRegistrationMode});
-      await SessionSyncCheckpoint.update({state:'synced',pendingSnapshot:'',nextAuditAt:new Date(this.now().getTime()+this.options.auditMs)})
+      if(providerMissing&&!accepted&&!snapshot.cancelled)await this.requireRegistryRefresh(ctx,sessionId);
+      await SessionSyncCheckpoint.update({state:accepted&&providerMissing?'provider-missing':'synced',pendingSnapshot:'',nextAuditAt:new Date(this.now().getTime()+this.options.auditMs)})
         .where(p=>p.equals({id:checkpointId}).and(mainScope(p,ctx))).exec(this.binding.dataset);
       changes.push({id:sessionId,revision:snapshot.revision});
       return {state:'synced',sessionId,revision:snapshot.revision};
-    }catch(error){await this.failedProjectionUnlocked(ctx,checkpointId);throw error;}
+    }catch(error){await this.failedProjectionUnlocked(ctx,checkpointId,providerMissing);throw error;}
   }
-  private async failedProjectionUnlocked(ctx:AuthorizedMainContext,checkpointId:string):Promise<void>{
-    try{await SessionSyncCheckpoint.update({state:'retry-needed',nextAuditAt:new Date(this.now().getTime()+this.options.auditMs)})
+  private async requireRegistryRefresh(ctx:AuthorizedMainContext,sessionId:string):Promise<void>{
+    // A restored meeting may have the same dates and revision but different personal links.
+    const audienceId=this.id(ctx,'reminder-audience',sessionId);
+    const readAudience=()=>SessionReminderAudience.selectAll()
+      .where(p=>p.equals({id:audienceId}).and(mainScope(p,ctx)).and(p.session.equals({id:sessionId}))).one().exec(this.binding.dataset);
+    const current=await readAudience();
+    if(!current?.enabled||current.audienceSource!=='provider-registry')return;
+    await SessionReminderAudience.update({health:'repair-required',registryRefreshEvidence:'',registryRefreshEpoch:''})
+      .where(p=>p.equals({id:audienceId}).and(mainScope(p,ctx)).and(p.session.equals({id:sessionId}))).exec(this.binding.dataset);
+    const held=await readAudience();
+    if(held?.health!=='repair-required'||held.registryRefreshEvidence||held.registryRefreshEpoch)throw new Error('Restored meeting roster hold could not be confirmed');
+  }
+  private async failedProjectionUnlocked(ctx:AuthorizedMainContext,checkpointId:string,providerMissing:boolean):Promise<void>{
+    try{await SessionSyncCheckpoint.update({state:providerMissing?'provider-missing':'retry-needed',nextAuditAt:new Date(this.now().getTime()+this.options.auditMs)})
       .where(p=>p.equals({id:checkpointId}).and(mainScope(p,ctx))).exec(this.binding.dataset);}
     catch{/* Keep the original failure and the nonempty pending snapshot visible. */}
   }

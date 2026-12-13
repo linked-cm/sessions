@@ -60,6 +60,8 @@ export function projectSessionReminders(ctx:RuntimeContext,snapshot:ReminderSnap
   if(!policy||policy.lateGraceMinutes===undefined||policy.expiryMinutesAfterStart===undefined||policy.staleData===undefined)return [];
   // Missing policy is disabled; malformed explicitly supplied policy is a visible configuration error.
   validateReminderPolicy(policy);
+  // A missing meeting or unresolved occurrence IDs can invalidate every saved join link.
+  if(o.syncState==='mapping-review'||o.syncState==='provider-missing')return [];
   const now=parseInstant(options.now),facts=scheduleFacts(snapshot),start=parseInstant(facts.startUtc),end=parseInstant(facts.endUtc);
   if(observation.occurrenceId!==o.id||observation.scheduleFingerprint!==reminderDigest(facts))throw new TypeError('Current schedule observation required');
   const registry=snapshot.registry;

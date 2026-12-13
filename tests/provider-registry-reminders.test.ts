@@ -1051,3 +1051,191 @@ it('does not reserve a due occurrence while checking existing destination metada
   await s.stop();
  }
 });
+
+it('holds a known missing Zoom meeting while a same-title peer keeps its reminders', async () => {
+  const app = await setup(1);
+  let targetStatus: 'ready' | 'missing' | 'transient' | 'ambiguous-404' = 'ready';
+  const sibling = { ...app.providerMeeting, id: '90071992547409931235' };
+  const fetchFixture = app.fetcher.getMockImplementation()!;
+  app.fetcher.mockImplementation(async (...args) => {
+    const { pathname } = new URL(String(args[0]));
+    if (pathname === '/v2/meetings/' + sibling.id) return Response.json(sibling);
+    if (pathname === '/v2/meetings/' + meeting.id) {
+      if (targetStatus === 'missing') return Response.json({ code: 3001, message: 'Synthetic missing' }, { status: 404 });
+      if (targetStatus === 'ambiguous-404') return new Response('Malformed synthetic response', { status: 404 });
+      if (targetStatus === 'transient') return Response.json({ code: 500, message: 'Synthetic outage' }, { status: 503 });
+    }
+    return fetchFixture(...args);
+  });
+  try {
+    const peerId = await app.runtime.runNative(ctx, async (runtime) => {
+      const { sessionId } = await runtime.services.sync.reconcile(ctx, { connectionId, providerSessionId: sibling.id });
+      await runtime.services.reminderPolicies.setSeries(ctx, { sessionId, expectedRevision: null, policy });
+      await runtime.services.reminderPolicies.setProviderAudience(ctx, { sessionId, expectedRevision: null, enabled: true });
+      await runtime.services.organizer.reconcileProviderRegistrants(ctx, { sessionId });
+      return app.ds.all(SessionOccurrence).find(slot => slot.session.id === sessionId)!.id;
+    });
+    const read = () => app.runtime.runNative(app.worker, runtime => runtime.source.read(app.worker, now.toISOString(), 'due-only'));
+    const sync = () => app.runtime.runNative(ctx, runtime => runtime.services.sync.reconcile(ctx, { connectionId, providerSessionId: meeting.id }));
+    const work = await read();
+    const old = work.find(input => input.source.id === app.occurrenceId)!;
+    expect(old).toBeDefined();
+    expect(work.some(input => input.source.id === peerId)).toBe(true);
+
+    targetStatus = 'transient';
+    await expect(sync()).rejects.toMatchObject({ status: 503 });
+    expect((await read()).some(input => deliveryKey(input) === deliveryKey(old))).toBe(true);
+
+    targetStatus = 'ambiguous-404';
+    await expect(sync()).rejects.toMatchObject({ status: 404, code: 'provider-error' });
+    expect((await read()).some(input => deliveryKey(input) === deliveryKey(old))).toBe(true);
+
+    targetStatus = 'missing';
+    await expect(sync()).rejects.toMatchObject({ status: 404, code: 'meeting-not-found' });
+    const checkpoint = () => app.ds.all(SessionSyncCheckpoint).find(row => row.session.id === app.sessionId)!;
+    expect(checkpoint().state).toBe('provider-missing');
+    expect(app.ds.all(SessionOccurrence).find(slot => slot.id === app.occurrenceId)?.state).toBe('scheduled');
+    const candidate = await read();
+    const preview = await app.runtime.runNative(ctx, current => current.services.organizer.preview(ctx, { occurrenceId: app.occurrenceId }));
+    const eligible = await app.runtime.runNative(app.worker, runtime => runtime.source.current(app.worker, old));
+    expect.soft(candidate.map(item => item.source.id)).not.toContain(app.occurrenceId);
+    expect.soft(candidate.map(item => item.source.id)).toContain(peerId);
+    expect.soft(preview.total).toBe(0);
+    expect.soft(eligible).toBeNull();
+
+    vi.spyOn(app.runtime.components.services.tasks, 'start').mockResolvedValue(undefined);
+    await app.runtime.start();
+    await app.runtime.runNative(app.worker, runtime => runtime.worker.reconcileNow());
+    const attempts = await app.runtime.runNative(app.worker, runtime => runtime.history.read(app.worker, deliveryKey(old)));
+    expect(attempts).toHaveLength(0);
+
+    targetStatus = 'transient';
+    await expect(sync()).rejects.toMatchObject({ status: 503 });
+    expect(checkpoint().state).toBe('provider-missing');
+    expect((await read()).some(input => input.source.id === app.occurrenceId)).toBe(false);
+
+    // A successful HTTP read can still fail while writing the fresh schedule to the graph.
+    targetStatus = 'ready';
+    app.providerMeeting.topic = 'Recovered call';
+    const updateQuery = app.ds.updateQuery.bind(app.ds);
+    let failProjection = true;
+    vi.spyOn(app.ds, 'updateQuery').mockImplementation(async query => {
+      const entry = query.toJSON();
+      if (failProjection && entry.shape === Session.shape.id && entry.data.title === 'Recovered call') {
+        throw new Error('Synthetic partial recovery');
+      }
+      return updateQuery(query);
+    });
+    await expect(sync()).rejects.toThrow('Synthetic partial recovery');
+    expect(checkpoint()).toMatchObject({ state: 'provider-missing', pendingSnapshot: expect.stringContaining('Recovered call') });
+    expect((await read()).some(input => input.source.id === app.occurrenceId)).toBe(false);
+
+    failProjection = false;
+    expect((await sync()).state).toBe('synced');
+    expect(checkpoint()).toMatchObject({ state: 'synced', pendingSnapshot: '' });
+    await app.runtime.runNative(ctx, runtime => runtime.services.organizer.reconcileProviderRegistrants(ctx, { sessionId: app.sessionId }));
+    expect((await read()).some(input => input.source.id === app.occurrenceId && input.template.key === 'session.reminder')).toBe(true);
+  } finally {
+    await app.stop();
+  }
+});
+
+it.each(['roster refresh', 'organizer edit'] as const)('holds reminders when %s discovers the meeting is gone', async entry => {
+  const app = await setup(1);
+  const reference = { connectionId, providerSessionId: meeting.id };
+  let missing = false;
+  const fetchFixture = app.fetcher.getMockImplementation()!;
+  app.fetcher.mockImplementation(async (...args) => {
+    const { pathname } = new URL(String(args[0]));
+    if (missing && pathname === '/v2/meetings/' + meeting.id) {
+      return Response.json({ code: 3001 }, { status: 404 });
+    }
+    return fetchFixture(...args);
+  });
+  try {
+    const due = () => app.runtime.runNative(app.worker, runtime => runtime.source.read(app.worker, now.toISOString(), 'due-only'));
+    const refreshRoster = () => app.runtime.runNative(ctx, runtime => runtime.services.organizer.reconcileProviderRegistrants(ctx, { sessionId: app.sessionId }));
+    expect((await due()).some(input => input.source.id === app.occurrenceId)).toBe(true);
+    const occurrence = app.ds.all(SessionOccurrence).find(row => row.id === app.occurrenceId)!;
+
+    missing = true;
+    if (entry === 'roster refresh') {
+      expect((await refreshRoster()).state).toBe('stale');
+    } else {
+      const status = await app.runtime.runNative(ctx, runtime => runtime.services.organizer.updateSettings(ctx, {
+        operationId: 'edit-missing-series', occurrenceId: occurrence.id, scope: 'series',
+        expectedRevision: occurrence.revision, common: { title: 'Proposed change' },
+      }));
+      expect(status.state).toBe('failed');
+      expect(app.fetcher.mock.calls.some(([, init]) => (init as RequestInit | undefined)?.method === 'PATCH')).toBe(false);
+    }
+    expect(app.ds.all(SessionSyncCheckpoint)[0]?.state).toBe('provider-missing');
+    expect(await due()).toEqual([]);
+
+    missing = false;
+    const recovered = await app.runtime.runNative(ctx, runtime => runtime.services.sync.reconcile(ctx, reference));
+    expect(recovered.state).toBe('synced');
+    expect(app.ds.all(SessionReminderAudience)[0]?.health).toBe('repair-required');
+    expect(await due()).toEqual([]);
+    expect((await refreshRoster()).state).toBe('synced');
+    expect((await due()).some(input => input.source.id === app.occurrenceId)).toBe(true);
+  } finally {
+    await app.stop();
+  }
+});
+
+it('rejects an older repair roster whose provider fetch straddles a same-revision missing-and-restored transition', async () => {
+  const app = await setup(1);
+  const fetchFixture = app.fetcher.getMockImplementation()!;
+  const enter = deferred<void>();
+  const resume = deferred<void>();
+  let stage: 'start' | 'missing' | 'restored' = 'start';
+  let delayed = false;
+  app.fetcher.mockImplementation(async (...args) => {
+    const url = new URL(String(args[0]));
+    if (stage === 'missing' && url.pathname === '/v2/meetings/' + meeting.id) {
+      return Response.json({ code: 3001 }, { status: 404 });
+    }
+    if (url.pathname.endsWith('/registrants') && url.searchParams.get('status') === 'approved') {
+      const original = await fetchFixture(...args);
+      const body = await original.json();
+      if (!delayed) {
+        delayed = true;
+        enter.resolve();
+        await resume.promise;
+        return Response.json(body);
+      }
+      if (stage === 'restored') {
+        for (const row of body.registrants) row.join_url = 'https://zoom.us/j/123?tk=restored';
+      }
+      return Response.json(body);
+    }
+    return fetchFixture(...args);
+  });
+  const sync = () => app.runtime.runNative(ctx, runtime =>
+    runtime.services.sync.reconcile(ctx, { connectionId, providerSessionId: meeting.id }));
+  const refresh = () => app.runtime.runNative(ctx, runtime =>
+    runtime.services.organizer.reconcileProviderRegistrants(ctx, { sessionId: app.sessionId }));
+  const due = () => app.runtime.runNative(app.worker, runtime => runtime.source.read(app.worker, now.toISOString(), 'due-only'));
+  try {
+    expect((await due()).length).toBeGreaterThan(0);
+    const audience = app.ds.all(SessionReminderAudience)[0];
+    audience.health = 'repair-required';
+    expect(await due()).toHaveLength(0);
+    const oldRead = refresh().catch(error => error);
+    await enter.promise;
+    stage = 'missing';
+    await expect(sync()).rejects.toMatchObject({ code: 'meeting-not-found' });
+    stage = 'restored';
+    await expect(sync()).resolves.toMatchObject({ state: 'synced' });
+    expect(await due()).toHaveLength(0);
+    resume.resolve();
+    expect.soft((await oldRead)?.state).not.toBe('synced');
+    expect.soft(await due()).toHaveLength(0);
+    await expect(refresh()).resolves.toMatchObject({ state: 'synced' });
+    expect((await due()).length).toBeGreaterThan(0);
+  } finally {
+    resume.resolve();
+    await app.stop();
+  }
+});

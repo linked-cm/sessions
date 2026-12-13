@@ -58,7 +58,10 @@ confirmed local outcome remains uncertain. Unknown creates require provider/oper
 evidence and are never guessed from a title/email or blindly retried.
 
 An ambiguous old/new occurrence-ID change retains existing local IDs/history and
-returns mapping-review. Explicit reviewed mapping repair is available. Successful
+returns mapping-review. Reminders and change notices for that series stay on hold
+until mapping review is complete, including when its reminder policy normally
+permits last-known data during a provider outage. Explicit reviewed mapping repair
+is available. Successful
 awaited domain writes publish only identifier hints; failed writes publish nothing.
 Publication failure does not undo committed records, so reconnect/focus refetch is
 required in S4. SSE itself is not implemented by this phase.
@@ -97,6 +100,23 @@ settings remain managed in Zoom; omitting settings on an edit preserves them.
 Commands for individual occurrences keep their operation target but reconcile the
 current full series after confirmation. Current app grants and provider account
 binding are checked again after credentials load and immediately before mutation.
+Organizer occurrence edits compare the displayed revision against the current
+series snapshot before changing the selected Zoom occurrence. Direct provider
+callers can continue to use the revision from an occurrence-specific read. A
+one-off organizer edit updates the meeting itself and keeps the projected local
+occurrence ID after Zoom confirms it is a scheduled one-off. A recurring response
+with missing dates cannot widen an occurrence edit to the whole series.
+Readback must name the requested meeting and must agree with the selected
+occurrence when Zoom returns its row. A contradictory response produces an
+uncertain command result and cannot project another meeting.
+
+To move a fixed-time Zoom series, send the full expected set of active
+`{startUtc, endUtc}` windows as `expectedOccurrences` on `updateSettings` or
+`SessionEdit`, along with the new schedule fields. An edit without this evidence
+is refused before PATCH. The confirmation checks dates independently of Zoom's
+occurrence IDs. A partial or contradictory provider result remains uncertain.
+Title changes and individual date moves use their existing revision checks.
+
 Registration target/policy authorization is refreshed after waits; identical
 concurrent confirmation retries return the same persisted operation result.
 

@@ -24,6 +24,30 @@ async function setup(count=2,activated=true,mode:'normal'|'credential-error'|'ou
  return{...f,runtime,sent,send,http,projected,setCredentialHook:(hook:()=>Promise<void>)=>{credentialHook=hook;},providerMeeting,sessionId,occurrenceId,worker:{...ctx,actorId:'worker'},stop:()=>runtime.stop()};
 }
 describe('owned registry reminder host integration',()=>{
+ it('keeps a cleared audience ineligible until a new roster publishes complete coverage',async()=>{
+  const fixture=await setup(1);
+  try{
+   const audience=fixture.ds.all(SessionReminderAudience)[0];
+   audience.health='stale';
+   audience.coverageRevision='';
+   const due=()=>fixture.runtime.runNative(fixture.worker,active=>active.source.read(fixture.worker,now.toISOString(),'due-only'));
+   expect(await due()).toEqual([]);
+   expect(await fixture.runtime.runNative(ctx,active=>active.services.organizer.reconcileProviderRegistrants(ctx,{
+    sessionId:fixture.sessionId,
+   }))).toMatchObject({state:'synced'});
+   expect(fixture.ds.all(SessionReminderAudience)[0].coverageRevision).toMatch(/^[0-9a-f]{64}$/u);
+   expect(await due()).toHaveLength(1);
+  }finally{await fixture.stop();}
+ });
+ it('refuses malformed nonempty coverage during reminder planning',async()=>{
+  const fixture=await setup(1);
+  try{
+   fixture.ds.all(SessionReminderAudience)[0].coverageRevision='invalid-coverage';
+   await expect(fixture.runtime.runNative(fixture.worker,active=>
+    active.source.read(fixture.worker,now.toISOString(),'due-only'))).rejects.toThrow('Registry reminder execution unavailable');
+   expect(fixture.send).not.toHaveBeenCalled();
+  }finally{await fixture.stop();}
+ });
  it.each([false,true])('repairs an unrecorded no-send before the next scheduled batch (expired=%s)',async expired=>{
   const s=await setup(1);
   try{

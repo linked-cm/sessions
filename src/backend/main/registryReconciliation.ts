@@ -8,7 +8,7 @@ import {MainSessionStore,SessionProcessCoordinator,mainScope,sessionSchedulePath
 import type {ProviderSnapshot} from '../../contracts/provider.js';
 import type {ProviderRegistryConfiguration} from '../configuration.js';
 import {seriesRegistrantAudience} from './seriesRegistrantAudience.js';
-import {providerRegistryCoverageRevision,deriveProviderRegistrationMode,type ProviderRegistrationMode} from './registryCoverage.js';
+import {providerRegistryCoverageRevision,deriveProviderRegistrationMode,readRegistryCoverageRevision,type ProviderRegistrationMode} from './registryCoverage.js';
 import {ZoomApiError} from '../providers/zoom/ZoomHttp.js';
 import {MainProviderRegistrantCollector,ProviderRegistrantCollectionError,type ProviderRegistrantCollectionRequest} from './collectProviderRegistrants.js';
 import {createProviderRegistrySessionPort,providerRosterWitness,type ProviderRegistryObservation} from './registry.js';
@@ -207,8 +207,7 @@ function readRegistryAudience(value:unknown):RegistryAudienceSnapshot|null {
     const health=healthValue===undefined?undefined:text(healthValue);
     const completeValue=Reflect.get(value,'lastCompleteAt')??undefined;
     const lastCompleteAt=completeValue===undefined?undefined:finiteEpoch(completeValue);
-    const coverageValue=Reflect.get(value,'coverageRevision')??undefined;
-    const coverageRevision=coverageValue===undefined?undefined:typeof coverageValue==='string'&&/^[0-9a-f]{64}$/.test(coverageValue)?coverageValue:unavailable();
+    const coverageRevision=readRegistryCoverageRevision(Reflect.get(value,'coverageRevision'));
     const snapshot:RegistryAudienceSnapshot={...copied,id,sessionId,source:'provider-registry',enabled,revision};
     if(health!==undefined)snapshot.health=health;
     if(lastCompleteAt!==undefined)snapshot.lastCompleteAt=lastCompleteAt;

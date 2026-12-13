@@ -38,6 +38,12 @@ export type RegistryCoverageInput={
   mode:ProviderRegistrationMode;allSeriesRegistrants?:boolean;occurrences:readonly RegistryCoverageOccurrence[];
 };
 function refused():never {throw new Error('Registry coverage unavailable');}
+/** Uninstall retains the audience settings and clears their stored coverage. */
+export function readRegistryCoverageRevision(value:unknown):string|undefined{
+  if(value===undefined||value===null||value==='')return undefined;
+  if(typeof value==='string'&&/^[0-9a-f]{64}$/u.test(value))return value;
+  return refused();
+}
 function opaque(value:unknown):string {
   if(typeof value!=='string'||!value.trim())refused();
   return value;

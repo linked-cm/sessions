@@ -22,6 +22,7 @@ class UnitRepository implements RegistrationRepository {
   policyValue:RegistrationPolicy={id:'policy',revision:'policy-1',allowedRoutes:['webid-email','account-email','user-provided'],
     defaultRoute:'account-email',requireRecordingConsent:false,publication:'public'};
   state='scheduled';
+  joinHeld=false;
   constructor(readonly now:()=>Date){}
   private check(c:RuntimeContext){if(c.organizationId!==ctx.organizationId||c.applicationId!==ctx.applicationId||c.environmentId!==ctx.environmentId)throw denied();}
   id(c:RuntimeContext,kind:string,key:string){this.check(c);return 'https://example.test/registration/'+kind+'/'+digest(key);}
@@ -35,6 +36,7 @@ class UnitRepository implements RegistrationRepository {
       startsAt:'2026-11-01T19:00:00Z',endsAt:'2026-11-01T20:00:00Z'};
   }
   async policy(c:RuntimeContext){this.check(c);return clone(this.policyValue);}
+  async joinScheduleHeld(c:RuntimeContext){this.check(c);return this.joinHeld;}
   async read(c:RuntimeContext,id:string){this.check(c);const row=this.rows.get(id);return row?clone(row):null;}
   async list(c:RuntimeContext,_t:RegistrationTarget,person:string){this.check(c);return [...this.rows.values()].filter(r=>r.personId===person).map(clone);}
   async create(_c:RuntimeContext,row:RegistrationRecord){if(this.rows.has(row.id))throw conflict('duplicate');this.rows.set(row.id,clone(row));return clone(row);}
@@ -128,6 +130,14 @@ describe('main-only provider-neutral registration',()=>{
   const again=await f.register({idempotencyKey:'different-click',identityRoute:'user-provided',registrationEmail:'new@example.test'});
   expect(again).toEqual({state:'approved',registrationId:id});expect(f.posts).toHaveLength(1);expect(f.repo.rows.get(id)).toEqual(before);
   expect(await f.service.resolveJoin(ctx,ref)).toEqual({ok:true,url:'https://zoom.example.test/private/registrant-1'});
+ });
+ it('withholds the registered owner\'s link during schedule repair and resolves it once the hold clears',async()=>{
+  const f=fixture();await approved(f);
+  f.repo.joinHeld=true;
+  expect(await f.service.resolveJoin(ctx,ref)).toEqual({ok:false,reason:'repair-required'});
+  f.repo.joinHeld=false;
+  expect(await f.service.resolveJoin(ctx,ref)).toEqual({ok:true,url:'https://zoom.example.test/private/registrant-1'});
+  expect(f.posts).toHaveLength(1);
  });
  it('sameEmail provenance update requires confirmation but recreates no provider registration',async()=>{
   const f=fixture(),id=await approved(f),before=f.repo.rows.get(id)!;

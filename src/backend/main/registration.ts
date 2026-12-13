@@ -13,6 +13,7 @@ export class MainRegistrationService extends RegistrationWorkflow<AuthorizedMain
     const repository=options.repository;
     super({...options,admit:store.admit.bind(store),repository:{...repository,
       id:repository.id.bind(repository),target:repository.target.bind(repository),policy:repository.policy.bind(repository),
+      ...(repository.joinScheduleHeld?{joinScheduleHeld:repository.joinScheduleHeld.bind(repository)}:{}),
       read:repository.read.bind(repository),list:repository.list.bind(repository),preview:repository.preview.bind(repository),readPreview:repository.readPreview.bind(repository),
       consumePreview:repository.consumePreview.bind(repository),bindProvider:repository.bindProvider.bind(repository),
       create:async(ctx,row)=>{const saved=await repository.create(ctx,row);await store.changed(ctx,options.publisher,saved.occurrenceId,saved.revision);return saved;},

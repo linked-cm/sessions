@@ -501,6 +501,7 @@ export class RegistrationWorkflow<Context extends RuntimeContext> {
     }
     await this.options.admit(ctx,'read');
     await this.options.audience.authorize(ctx,{account,target,policy,action:'join'});
+    if(await this.options.repository.joinScheduleHeld?.(ctx,target))return {ok:false,reason:'repair-required'};
     return {ok:true,url:authorizedJoinUrl(this.options.codec.open(row.privateJoinReference,row.id+'|join'))};
   }
 }

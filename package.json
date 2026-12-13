@@ -1,6 +1,6 @@
 {
   "name": "@linked.cm/sessions",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "description": "Portable Linked sessions and provider contracts",
   "type": "module",
   "license": "MIT",

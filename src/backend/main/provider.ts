@@ -2,7 +2,7 @@ import {snapshotZoomInput} from '../providers/zoom/snapshotZoomInput.js';
 import type {AuthorizedMainContext} from '../../contracts/runtime.js';
 import type {SessionProvider,ProviderSessionRef,SessionDraft,SessionEdit,EditScope,ProviderRegistrationInput,ProviderRegistrationRef,ProviderInstanceRef} from '../../contracts/provider.js';
 import type {ZoomSettingsV1} from '../../contracts/zoom.js';
-import {ZoomHttp,ZoomApiError} from '../providers/zoom/ZoomHttp.js';
+import {ZoomHttp,ZoomApiError,type ZoomRequestGrant} from '../providers/zoom/ZoomHttp.js';
 import {ZoomConnector} from '../providers/zoom/ZoomConnector.js';
 import {validateZoomSettings} from '../providers/zoom/validateZoomSettings.js';
 import {MainSessionStore,identifier,type MainSessionBinding} from './context.js';
@@ -32,14 +32,23 @@ export class MainZoomConnector implements SessionProvider<ZoomSettingsV1>{
       if(!connection||connection.providerKind!=='zoom'||connection.health==='disconnected'||connection.providerAccountId!==accountId)throw new Error('Zoom connection grant changed');
     };
     const clock=this.options.now??(()=>new Date());
-    const access={token:async(candidate:typeof ctx,connectionId:string)=>{
+    const token=async(candidate:typeof ctx,connectionId:string,rejectedGrant?:ZoomRequestGrant)=>{
       await this.store.admit(candidate,write?'write':'read');await this.options.authorize(candidate,operation,target);
       connectionKey=this.store.key(candidate,'provider-backoff',connectionId);
       const until=this.backoff.get(connectionKey);if(until!==undefined&&until>clock().getTime())throw new ZoomApiError(429,'provider-backoff',new Date(until).toISOString());
-      const grant=await this.options.oauth.token(candidate,connectionId);
-      await currentConnection(candidate,grant.accountId);tokenAccountId=grant.accountId;
+      const grant=await this.options.oauth.token(candidate,connectionId,rejectedGrant);
+      await currentConnection(candidate,grant.accountId);
+      if(rejectedGrant)await this.options.authorize(candidate,operation,target);
+      tokenAccountId=grant.accountId;
       return grant;
-    }};
+    };
+    const access={token,refreshRejectedAccessToken:token,
+      recordRejectedAccessToken:async(candidate:typeof ctx,connectionId:string,rejected:ZoomRequestGrant)=>{
+        await this.store.admit(candidate,'read');
+        await this.options.authorize(candidate,operation,target);
+        await currentConnection(candidate,rejected.accountId);
+        await this.options.oauth.recordRejectedToken(candidate,connectionId,rejected);
+      }};
     const transport=this.options.fetcher??this.options.oauth.fetcher;
     const fetcher:typeof fetch=async(...args)=>{const response=await transport(...args);
       if(response.status===429&&connectionKey){const raw=response.headers.get('retry-after');if(raw){const number=Number(raw),until=Number.isFinite(number)&&number>=0?

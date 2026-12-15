@@ -3,7 +3,7 @@ import type {IdentityChangePreview} from '../../contracts/identity.js';
 import type {SessionRef} from '../../contracts/sessions.js';
 import type {EditScope} from '../../contracts/provider.js';
 import {scopeFields} from '@linked.cm/notifications/models';
-import {Session,SessionRegistration,RegistrationRevision,RegistrationIdentityPreview,RegistrationProviderBinding} from '../../shapes/models.js';
+import {Session,SessionRegistration,SessionSyncCheckpoint,RegistrationRevision,RegistrationIdentityPreview,RegistrationProviderBinding} from '../../shapes/models.js';
 import {readRegistrationTarget,readRegistrationPolicy} from '../registration/reads.js';
 import type {RegistrationPrivateCodec,RegistrationPreviewRecord,RegistrationTarget} from '../registration/types.js';
 import {conflict,denied,canonicalMeeting} from '../registration/values.js';
@@ -32,6 +32,15 @@ function values(row:WorkflowRegistrationRecord){return {session:{id:row.sessionI
 export class MainGraphRegistrationRepository extends MainSessionStore implements WorkflowRegistrationRepository<AuthorizedMainContext>{
   constructor(binding:MainSessionBinding,readonly codec:RegistrationPrivateCodec,readonly coordinator:SessionProcessCoordinator,readonly now:()=>Date=()=>new Date()){super(binding);}
   async target(context:AuthorizedMainContext,ref:SessionRef,scope:EditScope){const ctx=await this.admit(context,'read');return readRegistrationTarget(this,ctx,ref,scope);}
+  async joinScheduleHeld(context:AuthorizedMainContext,target:RegistrationTarget):Promise<boolean>{
+    const ctx=await this.admit(context,'read');
+    const held=await SessionSyncCheckpoint.select(row=>[row.state]).where(row=>mainScope(row,ctx)
+      .and(row.session.equals({id:target.sessionId}))
+      .and(row.connection.equals({id:target.ref.connectionId}))
+      .and(row.providerSessionId.equals(target.ref.providerSessionId))
+      .and(row.state.equals('mapping-review').or(row.state.equals('provider-missing')))).one().exec(this.binding.dataset);
+    return held!==undefined&&held!==null;
+  }
   async policy(context:AuthorizedMainContext,target:RegistrationTarget){const ctx=await this.admit(context,'read');return readRegistrationPolicy(this,ctx,target);}
   async read(context:AuthorizedMainContext,id:string):Promise<WorkflowRegistrationRecord|null>{
     const ctx=await this.admit(context,'read');const row=await SessionRegistration.selectAll().where(p=>p.equals({id}).and(mainScope(p,ctx))).one().exec(this.binding.dataset);

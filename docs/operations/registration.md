@@ -6,6 +6,8 @@ The host constructs `GraphRegistrationRepository` from an authorized scoped Link
 
 All three identity choices are supported: `webid-email`, `account-email`, and `user-provided`. Generated identity remains selectable when the account has an email. Missing input prompts for that route; it never silently switches routes. A successful registration persists identity independently of later profile/default changes. The application join URL stays stable; `resolveJoin` reauthorizes the current person and returns the recipient-specific private URL only for an approved usable registration. There is no default early-join block; a host may configure `joinEarlyMinutes`.
 
+Before returning a personal link, the main runtime re-reads registration and schedule state under its existing scoped coordinator, after the audience check. A cancellation, later join window, or mapping hold takes effect before the link is returned. If the schedule or policy changed during that decision, a new join request starts with the current values.
+
 ## Register, change, cancel
 
 1. Call `register` with an explicit scope and client idempotency key. Provider connection/session ID plus canonical person form the graph guard, including local session aliases. An existing occurrence registration reused for that occurrence creates nothing. Expanding partial occurrence coverage into a series throws `sessions.registration.scopeOverlapRequiresConfirmation` with zero provider writes; a future UI must offer an explicit scope transition.

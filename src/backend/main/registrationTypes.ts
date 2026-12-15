@@ -9,6 +9,7 @@ export type WorkflowRegistrationRecord=RegistrationRecord;
 export interface WorkflowRegistrationRepository<Context extends RuntimeContext = AuthorizedMainContext> {
   id(ctx:Context,kind:string,key:string):string;
   target(ctx:Context,ref:SessionRef,scope:EditScope):Promise<RegistrationTarget>;
+  joinScheduleHeld?(ctx:Context,target:RegistrationTarget):Promise<boolean>;
   policy(ctx:Context,target:RegistrationTarget):Promise<RegistrationPolicy>;
   read(ctx:Context,id:string):Promise<WorkflowRegistrationRecord|null>;
   list(ctx:Context,target:RegistrationTarget,personId:string):Promise<WorkflowRegistrationRecord[]>;

@@ -13,7 +13,7 @@ import {MainSessionStore,digest,mainScope,sessionSchedulePath,type SessionSchedu
 import {openRegistryRefreshEvidence,sameProviderRosterWitness} from './registryRefreshEvidence.js';
 import {OccurrenceReminderStore} from './occurrenceReminders.js';
 import type {ProviderRegistryConfiguration} from '../configuration.js';
-import {providerRegistryCoverageRevision,readProviderRegistrationMode,type ProviderRegistrationMode} from './registryCoverage.js';
+import {providerRegistryCoverageRevision,readProviderRegistrationMode,readRegistryCoverageRevision,type ProviderRegistrationMode} from './registryCoverage.js';
 import {providerRegistryCompletedObservationRevision,providerRegistryPrivateAad} from './registryIdentity.js';
 import {parseAcceptedPendingSnapshot} from './pendingSnapshot.js';
 import {authorizedJoinUrl} from '../registration/values.js';
@@ -147,11 +147,12 @@ function readConnection(ctx:AuthorizedMainContext,value:unknown):ConnectionRow{
 function readAudience(ctx:AuthorizedMainContext,value:unknown):AudienceRow{
   try{
     const copied=copyCtx(ctx),source=row(value),placed=scope(copied,source);
-    const audienceSource=read(source,'audienceSource'),enabled=flag(read(source,'enabled')),health=read(source,'health')??undefined,coverageRevision=read(source,'coverageRevision')??undefined,lastComplete=read(source,'lastCompleteAt')??undefined;
+    const audienceSource=read(source,'audienceSource'),enabled=flag(read(source,'enabled')),health=read(source,'health')??undefined,
+      coverageRevision=readRegistryCoverageRevision(read(source,'coverageRevision')),lastComplete=read(source,'lastCompleteAt')??undefined;
     if(audienceSource!=='provider-registry')unavailable();
     const audience:AudienceRow={...placed,sessionId:refId(read(source,'session')),audienceSource,enabled,revision:text(read(source,'revision'))};
     if(health!==undefined)audience.health=text(health);
-    if(coverageRevision!==undefined)audience.coverageRevision=hex64(coverageRevision);
+    if(coverageRevision!==undefined)audience.coverageRevision=coverageRevision;
     if(lastComplete!==undefined)audience.lastCompleteTime=epoch(lastComplete);
     const evidence=read(source,'registryRefreshEvidence');
     if(evidence!=null&&typeof evidence!=='string')unavailable();

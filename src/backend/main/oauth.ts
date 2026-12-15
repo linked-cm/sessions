@@ -1,7 +1,7 @@
 import {createHash,randomBytes} from 'node:crypto';
 import {parseInstant} from '@linked.cm/notifications/models';
 import type {AuthorizedMainContext} from '../../contracts/runtime.js';
-import {ZoomApiError,ZoomTransportUncertain,parseZoomJson,record,text,ZoomHttp} from '../providers/zoom/ZoomHttp.js';
+import {ZoomApiError,ZoomTransportUncertain,parseZoomJson,record,text,ZoomHttp,type ZoomRequestGrant} from '../providers/zoom/ZoomHttp.js';
 import type {ZoomGrant} from '../providers/zoom/ZoomPrivateCodec.js';
 import {MainGraphZoomGrantStore} from './grants.js';
 import {identifier} from './context.js';
@@ -48,7 +48,8 @@ export class MainZoomOAuth {
     let response:Response;
     try{response=await this.fetcher('https://zoom.us/oauth/token',{method:'POST',redirect:'error',headers:{
       Authorization:'Basic '+Buffer.from(this.options.clientId+':'+secret).toString('base64'),
-      'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams(parameters).toString()});}
+      'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams(parameters).toString(),
+      signal:AbortSignal.timeout(10_000)});}
     catch{throw new ZoomTransportUncertain();}
     if(!response.ok){if(response.status>=500)throw new ZoomTransportUncertain();throw new ZoomApiError(response.status,
       response.status===429?'provider-backoff':'grant-disconnected',response.headers.get('retry-after')??undefined);}
@@ -58,19 +59,23 @@ export class MainZoomOAuth {
         expiresAt:new Date(this.now().getTime()+value.expires_in*1000).toISOString(),scopes:text(value.scope).split(/\s+/).filter(Boolean)};
     }catch{throw new ZoomTransportUncertain();}
   }
-  async token(context:AuthorizedMainContext,connectionId:string):Promise<{accessToken:string;hostUserId:string;accountId:string}>{
+  async token(context:AuthorizedMainContext,connectionId:string,rejectedGrant?:ZoomRequestGrant):Promise<ZoomRequestGrant>{
     const ctx=await this.grants.admit(context,'read');identifier(connectionId);
     return this.grants.coordinator.run(this.grants.key(ctx,'grant',connectionId),async()=>{
       const key=this.grants.key(ctx,'oauth-backoff',connectionId),until=this.backoff.get(key);
       if(until!==undefined&&until>this.now().getTime())throw new ZoomApiError(429,'provider-backoff',new Date(until).toISOString());
       const current=await this.grants.read(ctx,connectionId);
       if(current.state!=='ready'||current.connectionHealth==='disconnected')throw new ZoomApiError(409,'grant-disconnected');
-      let grant=current.grant;
-      if(parseInstant(grant.expiresAt).getTime()<=this.now().getTime()+30_000){
+      let {grant,version}=current;
+      if(rejectedGrant&&(grant.accountId!==rejectedGrant.accountId||grant.hostUserId!==rejectedGrant.hostUserId))throw new ZoomApiError(409,'grant-disconnected');
+      // A concurrent request may already have replaced the rejected credential.
+      const tokenWasRejected=grant.accessToken===rejectedGrant?.accessToken&&
+        (rejectedGrant.version===undefined||rejectedGrant.version===version);
+      if(tokenWasRejected||parseInstant(grant.expiresAt).getTime()<=this.now().getTime()+30_000){
         try{
           const refreshed=await this.tokenRequest(ctx,'read',{grant_type:'refresh_token',refresh_token:grant.refreshToken},()=>this.grants.state(ctx,connectionId,'uncertain'));
           grant={...refreshed,hostUserId:grant.hostUserId,accountId:grant.accountId};
-          await this.grants.replace(ctx,connectionId,current.version,grant);
+          version=await this.grants.replace(ctx,connectionId,current.version,grant);
         }catch(error){
           if(error instanceof ZoomApiError&&error.status===429){
             // A definite rate rejection did not rotate the credential. Preserve it,
@@ -84,7 +89,20 @@ export class MainZoomOAuth {
         }
       }
       await this.grants.admit(ctx,'read');
-      return {accessToken:grant.accessToken,hostUserId:grant.hostUserId,accountId:grant.accountId};
+      return {accessToken:grant.accessToken,hostUserId:grant.hostUserId,accountId:grant.accountId,version};
+    });
+  }
+  async recordRejectedToken(context:AuthorizedMainContext,connectionId:string,rejected:ZoomRequestGrant):Promise<void>{
+    const {version,accountId,hostUserId,accessToken}=rejected;
+    const ctx=await this.grants.admit(context,'read');
+    identifier(connectionId);
+    if(!version)return;
+    await this.grants.coordinator.run(this.grants.key(ctx,'grant',connectionId),async()=>{
+      const current=await this.grants.read(ctx,connectionId);
+      if(current.state==='ready'&&current.version===version&&current.grant.accountId===accountId&&
+        current.grant.hostUserId===hostUserId&&current.grant.accessToken===accessToken){
+        await this.grants.state(ctx,connectionId,'disconnected',version);
+      }
     });
   }
   async begin(context:AuthorizedMainContext,connectionId:string,redirectUri:string):Promise<string>{

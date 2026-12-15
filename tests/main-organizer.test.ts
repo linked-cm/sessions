@@ -3,11 +3,15 @@ import {MainSessionOrganizerService,type MainOrganizerOptions} from '../src/back
 import {createMainZoomServices} from '../src/backend/main/composition.js';
 import {inputDto} from '../src/backend/host/dto.js';
 import {MainReminderPolicyStore,ReminderSettingsConflictError,ReminderSettingsUnavailableError,type ReminderPolicyWrite} from '../src/backend/main/reminderPolicies.js';
-import {Session,SessionConnection,SessionOccurrence,SessionRegistration,SessionReminderAudience,SessionReminderPolicy,SessionSyncCheckpoint} from '../src/shapes/models.js';
+import {Session,SessionConnection,SessionOccurrence,SessionRegistration,SessionReminderAudience,SessionReminderPolicy,SessionSyncCheckpoint,ZoomGrantRecord} from '../src/shapes/models.js';
 import type {AuthorizedMainContext,SessionOperationStatus} from '../src/index.js';
 import {mainContext as ctx,mainBinding,selectRows} from './fixtures/main-backend.js';
 import {nonZoomProvider} from './fixtures/provider.js';
-import {connectionId as dslConnectionId,ctx as dslCtx,fixture as mainDsl} from './fixtures/main-dsl.js';
+import {clock as dslClock,connectionId as dslConnectionId,ctx as dslCtx,fixture as mainDsl} from './fixtures/main-dsl.js';
+import {MainGraphZoomGrantStore} from '../src/backend/main/grants.js';
+import {MainZoomOAuth} from '../src/backend/main/oauth.js';
+import {MainZoomConnector} from '../src/backend/main/provider.js';
+import {ZoomPrivateCodec} from '../src/backend/providers/zoom/ZoomPrivateCodec.js';
 const secret='PRIVATE-SENTINEL',now=new Date('2026-11-01T18:00:00Z');
 const common={title:'Call',kind:'meeting' as const,startUtc:'2026-11-01T19:00:00Z',endUtc:'2026-11-01T20:00:00Z',timezone:'UTC'};
 const connection={id:'conn-a',providerKind:'zoom',providerAccountId:'account-a',health:'connected',grantedApplicationIds:['app-a'],credentialReference:secret};
@@ -35,6 +39,113 @@ describe('main-only organizer DTO methods',()=>{
     const result=await f.service.overview(ctx);expect(JSON.stringify(result)).not.toContain(secret);
     expect(result.sessions[0]!.registrationCounts).toEqual({approved:1});expect(result.sessions[0]!.syncState).toBe('mapping-review');
     expect(result.worker).toEqual({enabled:false,running:false});expect(result).not.toHaveProperty('deliveryOwner');expect(result.scope.branchId).toBe('main');
+  });
+  it('shows a rejected or uncertain Zoom grant on the bound connection only',async()=>{
+    const {ds,binding,coordinator}=mainDsl();
+    const [stored]=ds.all(SessionConnection);
+    const codec=new ZoomPrivateCodec({activeKeyId:'fixture',readKey:()=>new Uint8Array(32)});
+    const grants=new MainGraphZoomGrantStore(binding,codec,coordinator);
+    const id=grants.id(dslCtx,'zoom-grant',dslConnectionId);
+    const encryptedGrant=codec.seal({accessToken:secret,refreshToken:'fixture',expiresAt:'2026-12-01T00:00:00Z',
+      scopes:[],accountId:'acct',hostUserId:'host'},id+'|version-1');
+    const linkedGrant={...dslCtx,id,connection:{id:dslConnectionId},version:'version-1',encryptedGrant};
+    stored.credentialReference=linkedGrant.id;
+    ds.seed(ZoomGrantRecord,{...linkedGrant,state:'ready'});
+    ds.seed(ZoomGrantRecord,{...linkedGrant,id:'https://test.example/unbound-grant',state:'disconnected'});
+    const foreignGrant={...linkedGrant,id:'https://test.example/foreign-grant',applicationId:'other-app',state:'disconnected'};
+    ds.seed(ZoomGrantRecord,foreignGrant);
+    const service=new MainSessionOrganizerService({...fixture().service.options,binding,grants});
+    const health=async()=>{
+      const overview=await service.overview(dslCtx);
+      expect(JSON.stringify(overview)).not.toContain(secret);
+      return overview.connections[0]?.health;
+    };
+    stored.credentialReference=foreignGrant.id;
+    expect(await health()).toBe('unavailable');
+    stored.credentialReference='https://test.example/missing-grant';
+    expect(await health()).toBe('unavailable');
+    stored.credentialReference=linkedGrant.id;
+    expect(await health()).toBe('connected');
+    ds.all(ZoomGrantRecord)[0].state='disconnected';
+    expect(await health()).toBe('disconnected');
+    ds.all(ZoomGrantRecord)[0].state='uncertain';
+    expect(await health()).toBe('unavailable');
+    expect(stored.health).toBe('connected');
+    ds.all(ZoomGrantRecord)[0].state='ready';
+    expect(await health()).toBe('connected');
+  });
+  it.each(['backlink','connection reference','noncanonical ID','account','version','encrypted grant'] as const)
+  ('blocks discovery when the grant has a missing or mismatched %s',async mismatch=>{
+    const {ds,binding,coordinator}=mainDsl();
+    const codec=new ZoomPrivateCodec({activeKeyId:'fixture',readKey:()=>new Uint8Array(32)});
+    const grants=new MainGraphZoomGrantStore(binding,codec,coordinator,dslClock);
+    const grant={accessToken:'synthetic-token',refreshToken:'synthetic-refresh',expiresAt:'2026-11-07T00:00:00Z',
+      scopes:['read'],hostUserId:'host',accountId:'acct'};
+    await grants.connect(dslCtx,dslConnectionId,grant);
+    const storedConnection=ds.all(SessionConnection)[0]!;
+    const storedGrant=ds.all(ZoomGrantRecord)[0]!;
+    const previousConnection=structuredClone(storedConnection),previousGrant=structuredClone(storedGrant);
+    const other='https://test.example/other';
+    if(mismatch==='backlink')storedGrant.connection={id:other};
+    if(mismatch==='connection reference')storedConnection.credentialReference=other;
+    if(mismatch==='noncanonical ID')storedGrant.id=storedConnection.credentialReference=other;
+    if(mismatch==='account')storedConnection.providerAccountId='other-account';
+    if(mismatch==='version')storedGrant.version='';
+    if(mismatch==='encrypted grant')storedGrant.encryptedGrant='';
+    const fetcher=vi.fn(async()=>Response.json({meetings:[{id:'2345',topic:'Fixture',type:2}]}));
+    const oauth=new MainZoomOAuth(grants,{clientId:'synthetic',clientSecret:'synthetic',registeredRedirectUris:[],
+      stateLifetimeMs:60_000,now:dslClock,fetcher});
+    const provider=new MainZoomConnector({binding,oauth,authorize:async()=>{},now:dslClock});
+    const organizer=new MainSessionOrganizerService({...fixture().service.options,binding,oauth,grants,provider});
+    expect((await organizer.overview(dslCtx)).connections[0]?.health).toBe('unavailable');
+    await expect(organizer.listImportable(dslCtx,{connectionId:dslConnectionId})).rejects.toThrow('Zoom grant unavailable');
+    expect(fetcher).not.toHaveBeenCalled();
+
+    Object.assign(storedConnection,previousConnection);
+    Object.assign(storedGrant,previousGrant);
+    expect((await organizer.overview(dslCtx)).connections[0]?.health).toBe('connected');
+    expect((await organizer.listImportable(dslCtx,{connectionId:dslConnectionId})).items).toHaveLength(1);
+    expect(fetcher).toHaveBeenCalledOnce();
+  });
+  it.each(['rejected','reauthorized','healthy'] as const)('handles a retried Zoom read when the replacement is %s',async mode=>{
+    const {binding,coordinator}=mainDsl();
+    const codec=new ZoomPrivateCodec({activeKeyId:'fixture',readKey:()=>new Uint8Array(32)});
+    const grants=new MainGraphZoomGrantStore(binding,codec,coordinator,dslClock);
+    const initial={accessToken:'old',refreshToken:'old-refresh',expiresAt:'2026-11-07T00:00:00Z',
+      scopes:['read'],hostUserId:'host',accountId:'acct'};
+    await grants.connect(dslCtx,dslConnectionId,initial);
+    let reads=0,rotations=0;
+    const fetcher=vi.fn(async (url:RequestInfo|URL)=>{
+      if(String(url).endsWith('/oauth/token')){
+        rotations++;
+        return Response.json({access_token:'fresh',refresh_token:'fresh-refresh',expires_in:3600,scope:'read'});
+      }
+      reads++;
+      if(reads===1)return Response.json({code:124},{status:401});
+      if(reads===2&&mode!=='healthy'){
+        if(mode==='reauthorized')await grants.connect(dslCtx,dslConnectionId,{...initial,accessToken:'fresh',refreshToken:'consent-refresh'});
+        return Response.json({code:124},{status:401});
+      }
+      return Response.json({meetings:[{id:'2345',topic:'Fixture',type:2}]});
+    });
+    const oauth=new MainZoomOAuth(grants,{clientId:'synthetic',clientSecret:'synthetic',registeredRedirectUris:[],
+      stateLifetimeMs:60_000,now:dslClock,fetcher});
+    const provider=new MainZoomConnector({binding,oauth,authorize:async()=>{},now:dslClock});
+    const organizer=new MainSessionOrganizerService({...fixture().service.options,binding,oauth,grants,provider});
+    const list=()=>organizer.listImportable(dslCtx,{connectionId:dslConnectionId});
+    if(mode==='healthy')expect((await list()).items).toHaveLength(1);
+    else await expect(list()).rejects.toMatchObject({code:'grant-disconnected'});
+
+    const view=await organizer.overview(dslCtx);
+    expect(view.connections[0]?.health).toBe(mode==='rejected'?'disconnected':'connected');
+    if(mode==='rejected'){
+      await expect(list()).rejects.toMatchObject({code:'grant-disconnected'});
+      expect(reads).toBe(2);
+    }else{
+      expect((await list()).items).toHaveLength(1);
+      expect(reads).toBe(3);
+    }
+    expect(rotations).toBe(1);
   });
   it('off/draft/foreign actor refuse before any graph or provider calls and enabled main control works',async()=>{
     const f=fixture(),query=selectRows(SessionConnection,()=>[connection]);f.enabled(false);

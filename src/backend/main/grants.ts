@@ -1,5 +1,5 @@
 import {randomUUID} from 'node:crypto';
-import {scopeFields} from '@linked.cm/notifications/models';
+import {parseInstant,scopeFields} from '@linked.cm/notifications/models';
 import type {AuthorizedMainContext} from '../../contracts/runtime.js';
 import {SessionConnection,ZoomGrantRecord,ZoomOAuthState} from '../../shapes/models.js';
 import {ZoomPrivateCodec,type ZoomGrant} from '../providers/zoom/ZoomPrivateCodec.js';
@@ -22,8 +22,8 @@ export function zoomConnectionUnlinked(connection:{health?:string;pendingUnlink?
 
 export interface MainGrantRepository {
   read(ctx:AuthorizedMainContext,connectionId:string):Promise<{id:string;version:string;state:string;grant:ZoomGrant;connectionHealth?:SessionConnection['health']}>;
-  replace(ctx:AuthorizedMainContext,connectionId:string,expectedVersion:string,grant:ZoomGrant):Promise<void>;
-  state(ctx:AuthorizedMainContext,connectionId:string,state:'ready'|'uncertain'|'disconnected'):Promise<void>;
+  replace(ctx:AuthorizedMainContext,connectionId:string,expectedVersion:string,grant:ZoomGrant):Promise<string>;
+  state(ctx:AuthorizedMainContext,connectionId:string,state:'ready'|'uncertain'|'disconnected',expectedVersion?:string):Promise<void>;
 }
 /** Encrypted grant and one-use authorization records. Connection changes share the delivery boundary. */
 export class MainGraphZoomGrantStore extends MainSessionStore implements MainGrantRepository {
@@ -84,27 +84,48 @@ export class MainGraphZoomGrantStore extends MainSessionStore implements MainGra
     const connection=await this.connection(ctx,connectionId);
     if(!connection)throw new Error('Zoom connection not granted');
     const id=this.id(ctx,'zoom-grant',connectionId);
-    const row=await ZoomGrantRecord.selectAll().where(p=>p.equals({id}).and(mainScope(p,ctx))).one().exec(this.binding.dataset);
-    if(!row){
+    const row=connection.credentialReference===id
+      ? await ZoomGrantRecord.selectAll().where(p=>p.equals({id}).and(mainScope(p,ctx))
+        .and(p.connection.equals({id:connectionId}))).one().exec(this.binding.dataset)
+      : null;
+    if(!row||row.id!==id||row.connection?.id!==connectionId){
       if(connection.health==='disconnected')throw new ZoomApiError(409,'grant-disconnected');
       throw new Error('Zoom grant unavailable');
     }
-    return {id,version:row.version,state:row.state,connectionHealth:connection.health,
-      grant:this.codec.open<ZoomGrant>(row.encryptedGrant,id+'|'+row.version)};
+    try{
+      const version=identifier(row.version);
+      const grant=this.codec.open<ZoomGrant>(row.encryptedGrant,id+'|'+version);
+      identifier(grant.accessToken);
+      identifier(grant.refreshToken);
+      identifier(grant.hostUserId);
+      parseInstant(grant.expiresAt);
+      if(grant.accountId!==identifier(connection.providerAccountId)||
+        !Array.isArray(grant.scopes)||grant.scopes.some(scope=>typeof scope!=='string'||!scope.trim())){
+        throw new Error('Invalid Zoom grant binding');
+      }
+      return {id,version,state:row.state,connectionHealth:connection.health,grant};
+    }catch{
+      throw new Error('Zoom grant unavailable');
+    }
   }
-  async replace(context:AuthorizedMainContext,connectionId:string,expectedVersion:string,grant:ZoomGrant):Promise<void>{
+  async replace(context:AuthorizedMainContext,connectionId:string,expectedVersion:string,grant:ZoomGrant):Promise<string>{
     const ctx=await this.admit(context,'write');
     const current=await this.read(ctx,connectionId);if(current.version!==expectedVersion)throw new Error('Zoom grant changed');
     const version=randomUUID();
     // Refresh rotates the sealed grant only. The connection's authorization lower bound stays.
     await ZoomGrantRecord.update({version,encryptedGrant:this.codec.seal(grant,current.id+'|'+version),state:'ready'})
-      .where(p=>p.equals({id:current.id}).and(mainScope(p,ctx)).and(p.version.equals(expectedVersion))).exec(this.binding.dataset);
+      .where(p=>p.equals({id:current.id}).and(mainScope(p,ctx)).and(p.connection.equals({id:connectionId}))
+        .and(p.version.equals(expectedVersion))).exec(this.binding.dataset);
     if((await this.read(ctx,connectionId)).version!==version)throw new Error('Zoom grant persistence unconfirmed');
+    return version;
   }
-  async state(context:AuthorizedMainContext,connectionId:string,state:'ready'|'uncertain'|'disconnected'):Promise<void>{
+  async state(context:AuthorizedMainContext,connectionId:string,state:'ready'|'uncertain'|'disconnected',expectedVersion?:string):Promise<void>{
     const ctx=await this.admit(context,'write');const current=await this.read(ctx,connectionId);
-    await ZoomGrantRecord.update({state}).where(p=>p.equals({id:current.id}).and(mainScope(p,ctx))).exec(this.binding.dataset);
-    if((await this.read(ctx,connectionId)).state!==state)throw new Error('Zoom grant state persistence unconfirmed');
+    if(expectedVersion!==undefined&&current.version!==expectedVersion)throw new Error('Zoom grant changed');
+    await ZoomGrantRecord.update({state}).where(p=>p.equals({id:current.id}).and(mainScope(p,ctx))
+      .and(p.connection.equals({id:connectionId})).and(p.version.equals(current.version))).exec(this.binding.dataset);
+    const saved=await this.read(ctx,connectionId);
+    if(saved.version!==current.version||saved.state!==state)throw new Error('Zoom grant state persistence unconfirmed');
   }
   async saveOAuthState(context:AuthorizedMainContext,value:{state:string;connectionId:string;redirectUri:string;verifier:string;expiresAt:Date}):Promise<void>{
     const ctx=await this.admit(context,'write'),id=this.id(ctx,'zoom-oauth-state',identifier(value.state));

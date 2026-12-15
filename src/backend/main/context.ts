@@ -18,6 +18,14 @@ export interface MainSessionBinding extends ModelBinding {
   /** Host verifies the backend-only store binding. A literal flag is not proof. */
   verifyPrivateAccess(context:AuthorizedMainContext):Promise<void>;
 }
+type MainAdmission = (context:AuthorizedMainContext, operation:'read'|'write') => Promise<void>;
+const hostAdmissions = new WeakMap<MainSessionBinding,MainAdmission>();
+
+/** Used only by the owned execution boundary, whose admission checks both host permissions. */
+export function registerHostAdmission(binding:MainSessionBinding, check:MainAdmission):void {
+  hostAdmissions.set(binding,check);
+}
+
 type Equality<T>={equals(value:T):ExpressionNode};
 export type MainScopeQuery={organizationId:Equality<string>;applicationId:Equality<string>;environmentId:Equality<string>;branchId:Equality<string>};
 export function mainScope(query:MainScopeQuery, context:AuthorizedMainContext):ExpressionNode {
@@ -146,6 +154,7 @@ export class SessionProcessCoordinator {
 /** Every entry reauthorizes a copied main context before private data/provider I/O. */
 export class MainSessionStore extends SessionModelProvider {
   declare readonly binding:MainSessionBinding;
+  readonly #hostAdmission: MainAdmission | undefined;
   constructor(binding:MainSessionBinding) {
     if(binding.scope.branchId!=='main'||!binding.mainBranchId?.trim()||!binding.automationActorId?.trim()||
       binding.executionBranchId!==binding.mainBranchId||
@@ -153,12 +162,17 @@ export class MainSessionStore extends SessionModelProvider {
       throw new TypeError('An authorized private main binding is required');
     }
     super(binding);
+    this.#hostAdmission = hostAdmissions.get(binding);
   }
   async admit(value:RuntimeContext,operation:'read'|'write'):Promise<AuthorizedMainContext> {
     const admitted=await admitSessionMainContext(value,{authorize:async context=>{
       assertRuntimeScope(context,this.binding.scope);
-      await this.binding.authorize(context,operation);
-      await this.binding.verifyPrivateAccess(context);
+      if (this.#hostAdmission) {
+        await this.#hostAdmission(context,operation);
+      } else {
+        await this.binding.authorize(context,operation);
+        await this.binding.verifyPrivateAccess(context);
+      }
     }});
     if(!admitted.ok)throw new SessionMainAccessError();
     return admitted.context;

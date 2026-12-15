@@ -39,7 +39,7 @@ describe('main backend admission and direct operations',()=>{
     let grant={accessToken:'old',refreshToken:'old-refresh',expiresAt:'2026-11-01T17:00:00Z',scopes:['meeting:read:meeting'],accountId:'zoom-a',hostUserId:'host-a'},state='ready',version='v1';
     vi.spyOn(store,'read').mockImplementation(async()=>({id:'grant-a',version,state,grant:{...grant}}));
     vi.spyOn(store,'state').mockImplementation(async(_c,_id,next)=>{state=next;});
-    vi.spyOn(store,'replace').mockImplementation(async(_c,_id,_expected,next)=>{grant={...next};version='v2';state='ready';});
+    vi.spyOn(store,'replace').mockImplementation(async(_c,_id,_expected,next)=>{grant={...next};version='v2';state='ready';return version;});
     const fetcher=vi.fn(async()=>new Response(JSON.stringify({access_token:'new',refresh_token:'new-refresh',expires_in:3600,scope:'meeting:read:meeting'})));
     const options={clientId:'synthetic-client',clientSecret:'synthetic-secret',registeredRedirectUris:['https://example.test/callback'],stateLifetimeMs:600000,fetcher,now:clock};
     const oauth=new MainZoomOAuth(store,options);
@@ -56,7 +56,7 @@ describe('main backend admission and direct operations',()=>{
     let state:'ready'|'uncertain'|'disconnected'='ready';
     vi.spyOn(store,'read').mockImplementation(async()=>({id:'grant-a',version:'v1',state,grant}));
     vi.spyOn(store,'state').mockImplementation(async(_ctx,_id,next)=>{state=next;});
-    const replace=vi.spyOn(store,'replace').mockResolvedValue();
+    const replace=vi.spyOn(store,'replace').mockResolvedValue('v2');
     const deadline=new AbortController();
     let resolveStarted!:(signal:AbortSignal|null|undefined)=>void;
     const started=new Promise<AbortSignal|null|undefined>(resolve=>{resolveStarted=resolve;});
@@ -84,7 +84,7 @@ describe('main backend admission and direct operations',()=>{
     const h=mainBinding(),store=new MainGraphZoomGrantStore(h.binding,codec,new SessionProcessCoordinator(),clock);
     const saved={accessToken:'current',refreshToken:'current-refresh',expiresAt:'2026-11-01T17:00:00Z',scopes:[],accountId:'account-a',hostUserId:'host-a'};
     vi.spyOn(store,'read').mockResolvedValue({id:'g',version:'v1',state:'ready',grant:saved});
-    const state=vi.spyOn(store,'state').mockResolvedValue(),replace=vi.spyOn(store,'replace').mockResolvedValue();
+    const state=vi.spyOn(store,'state').mockResolvedValue(),replace=vi.spyOn(store,'replace').mockResolvedValue('v2');
     const fetcher=vi.fn(async()=>Response.json({access_token:'new',refresh_token:'new-refresh',expires_in:3600,scope:'meeting:read:meeting'}));
     const oauth=new MainZoomOAuth(store,{clientId:'synthetic',clientSecret:'synthetic',registeredRedirectUris:[],stateLifetimeMs:60000,fetcher,now:clock});
     const rejected={accessToken:'previous',accountId:saved.accountId,hostUserId:saved.hostUserId};
@@ -107,7 +107,7 @@ describe('main backend admission and direct operations',()=>{
     const h=mainBinding(),store=new MainGraphZoomGrantStore(h.binding,codec,new SessionProcessCoordinator(),clock);
     let instant=now.getTime(),state='ready',version='v1',grant={accessToken:'old',refreshToken:'old-refresh',expiresAt:'2026-11-01T17:00:00Z',scopes:['meeting:read:meeting'],accountId:'zoom-a',hostUserId:'host-a'};
     vi.spyOn(store,'read').mockImplementation(async()=>({id:'grant-a',version,state,grant:{...grant}}));vi.spyOn(store,'state').mockImplementation(async(_c,_id,next)=>{state=next;});
-    vi.spyOn(store,'replace').mockImplementation(async(_c,_id,_version,next)=>{grant={...next};version='v2';state='ready';});
+    vi.spyOn(store,'replace').mockImplementation(async(_c,_id,_version,next)=>{grant={...next};version='v2';state='ready';return version;});
     const fetcher=vi.fn(async()=>new Response('{}',{status:429,headers:{'retry-after':'30'}}));
     const oauth=new MainZoomOAuth(store,{clientId:'synthetic',clientSecret:'synthetic',registeredRedirectUris:[],stateLifetimeMs:60000,fetcher,now:()=>new Date(instant)});
     await expect(oauth.token(ctx,'conn-a')).rejects.toMatchObject({status:429});expect(state).toBe('ready');expect(grant.refreshToken).toBe('old-refresh');
@@ -476,7 +476,7 @@ describe('S1a retained OAuth and webhook business boundaries',()=>{
     for(const rejected of [true,false]){
       const h=mainBinding(),store=new MainGraphZoomGrantStore(h.binding,codec,new SessionProcessCoordinator(),clock);
       vi.spyOn(store,'read').mockResolvedValue({id:'g',version:'v1',state:'ready',grant:{accessToken:'old',refreshToken:'old-refresh',expiresAt:'2026-11-01T17:00:00Z',scopes:[],accountId:'account-a',hostUserId:'host-a'}});
-      const state=vi.spyOn(store,'state').mockResolvedValue(),replace=vi.spyOn(store,'replace').mockResolvedValue();
+      const state=vi.spyOn(store,'state').mockResolvedValue(),replace=vi.spyOn(store,'replace').mockResolvedValue('v2');
       const fetcher=vi.fn(async()=>rejected?new Response('PRIVATE-PROVIDER-BODY',{status:400}):Response.json({access_token:'new',refresh_token:'new-refresh',expires_in:3600,scope:'meeting:read:meeting'}));
       const oauth=new MainZoomOAuth(store,{clientId:'synthetic',clientSecret:'synthetic',registeredRedirectUris:[],stateLifetimeMs:60000,fetcher,now:clock});
       if(rejected){await expect(oauth.token(ctx,'conn-a')).rejects.toMatchObject({code:'grant-disconnected',message:expect.not.stringContaining('PRIVATE-PROVIDER-BODY')});expect(state).toHaveBeenLastCalledWith(ctx,'conn-a','disconnected');expect(replace).not.toHaveBeenCalled();}

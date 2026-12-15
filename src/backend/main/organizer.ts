@@ -2,7 +2,8 @@ import {snapshotZoomInput} from '../providers/zoom/snapshotZoomInput.js';
 import type {AuthorizedMainContext,SessionOrganizerAPI,SessionOrganizerOperation,SessionOrganizerOverview,SessionDeliveryPreview,SessionProviderRegistryResult,SessionWorkerStatus,SessionChangePublisher} from '../../index.js';
 import type {CommonSessionData,SessionProvider} from '../../contracts/provider.js';
 import type {OrganizerZoomSettings,ZoomSettingsV1} from '../../contracts/zoom.js';
-import {Session,SessionOccurrence,SessionConnection,SessionRegistration,SessionSyncCheckpoint,ZoomGrantRecord} from '../../shapes/models.js';
+import {Session,SessionOccurrence,SessionConnection,SessionRegistration,SessionSyncCheckpoint} from '../../shapes/models.js';
+import {ZoomApiError} from '../providers/zoom/ZoomHttp.js';
 import {parseInstant,assertTimeZone} from '@linked.cm/notifications/models';
 import {MainSessionStore,mainScope,identifier,SessionMainAccessError,SessionProcessCoordinator,sessionSchedulePath,type MainSessionBinding} from './context.js';
 import {ProviderRegistrySetupRequiredError,ProviderRegistryUnavailableError} from './registryReconciliation.js';
@@ -98,30 +99,34 @@ export class MainSessionOrganizerService extends MainSessionStore implements Ses
   }
   async overview(context:AuthorizedMainContext):Promise<SessionOrganizerOverview>{
     const ctx=await this.organizer(context,'overview');
-    const [connections,sessions,occurrences,registrations,checkpoints,unavailableGrants]=await Promise.all([
+    const [connections,sessions,occurrences,registrations,checkpoints]=await Promise.all([
       SessionConnection.selectAll().where(p=>mainScope(p,ctx)).exec(this.binding.dataset),
       Session.selectAll().where(p=>mainScope(p,ctx)).exec(this.binding.dataset),
       SessionOccurrence.selectAll().where(p=>mainScope(p,ctx)).exec(this.binding.dataset),
       SessionRegistration.selectAll().where(p=>mainScope(p,ctx)).exec(this.binding.dataset),
       SessionSyncCheckpoint.selectAll().where(p=>mainScope(p,ctx)).exec(this.binding.dataset),
-      ZoomGrantRecord.select(p=>[p.connection,p.state]).where(p=>mainScope(p,ctx).and(p.state.oneOf(['disconnected','uncertain']))).exec(this.binding.dataset),
     ]);
+    const connectionViews=await Promise.all(connections.map(async row=>{
+      let health=row.health;
+      if(row.providerKind==='zoom'&&health==='connected'){
+        // Read the same scoped, validated grant that provider calls require.
+        try{
+          const grant=await this.options.grants.read(ctx,row.id);
+          if(grant.state==='disconnected'||grant.connectionHealth==='disconnected')health='disconnected';
+          else if(grant.state!=='ready'||grant.connectionHealth!=='connected')health='unavailable';
+        }catch(error){
+          health=error instanceof ZoomApiError&&error.code==='grant-disconnected'?'disconnected':'unavailable';
+        }
+      }
+      return {id:row.id,providerKind:row.providerKind,providerAccountId:row.providerAccountId,
+        health,grantedApplicationIds:grantedApplications(row)};
+    }));
     await this.organizer(ctx,'overview');
     const worker=this.options.worker();
     if(typeof worker.enabled!=='boolean'||typeof worker.running!=='boolean')throw new Error('Invalid worker status');
-    const grantById=new Map(unavailableGrants.map(grant=>[grant.id,grant]));
     return {scope:{organizationId:ctx.organizationId,applicationId:ctx.applicationId,environmentId:ctx.environmentId,branchId:'main'},
       authorizationRedirectUris:[...this.options.oauth.options.registeredRedirectUris],worker:{enabled:worker.enabled,running:worker.running},
-      connections:connections.map(row=>{
-        let health=row.health;
-        const grant=grantById.get(row.credentialReference);
-        if(row.providerKind==='zoom'&&health==='connected'&&grant?.connection?.id===row.id){
-          if(grant.state==='disconnected')health='disconnected';
-          if(grant.state==='uncertain')health='unavailable';
-        }
-        return {id:row.id,providerKind:row.providerKind,providerAccountId:row.providerAccountId,
-          health,grantedApplicationIds:grantedApplications(row)};
-      }),
+      connections:connectionViews,
       sessions:sessions.map(row=>{const registrationCounts:Record<string,number>=Object.create(null) as Record<string,number>;
         for(const item of registrations.filter(item=>item.session.id===row.id))registrationCounts[item.state]=(registrationCounts[item.state]??0)+1;
         return {id:row.id,title:row.title,connectionId:row.connection.id,providerSessionId:row.providerSessionId,revision:row.revision,registrationCounts,

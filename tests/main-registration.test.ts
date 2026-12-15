@@ -22,6 +22,7 @@ class UnitRepository implements RegistrationRepository {
   policyValue:RegistrationPolicy={id:'policy',revision:'policy-1',allowedRoutes:['webid-email','account-email','user-provided'],
     defaultRoute:'account-email',requireRecordingConsent:false,publication:'public'};
   state='scheduled';
+  scheduleOffset=0;
   joinHeld=false;
   constructor(readonly now:()=>Date){}
   private check(c:RuntimeContext){if(c.organizationId!==ctx.organizationId||c.applicationId!==ctx.applicationId||c.environmentId!==ctx.environmentId)throw denied();}
@@ -29,11 +30,14 @@ class UnitRepository implements RegistrationRepository {
   async target(c:RuntimeContext,r:typeof ref,coverage:'series'|'occurrence'):Promise<RegistrationTarget>{
     this.check(c);if(r.applicationId!==c.applicationId||!['occ-1','occ-2','alias-1'].includes(r.occurrenceId))throw denied();
     const providerOccurrenceId=r.occurrenceId==='occ-2'?'two':'one';
+    const scheduled=(value:string)=>{
+      return this.scheduleOffset?new Date(Date.parse(value)+this.scheduleOffset).toISOString():value;
+    };
     return {sessionId:r.occurrenceId==='alias-1'?'session-alias':'session-a',occurrenceId:r.occurrenceId,
       ref:{connectionId:'connection-a',providerSessionId:'90071992547409931234',...(coverage==='occurrence'?{providerOccurrenceId}:{})},
       coveredOccurrenceIds:coverage==='series'?['occ-1','occ-2','alias-1']:providerOccurrenceId==='one'?['occ-1','alias-1']:['occ-2'],
       coverageKeys:coverage==='series'?['*']:[providerOccurrenceId],scope:coverage,state:this.state,
-      startsAt:'2026-11-01T19:00:00Z',endsAt:'2026-11-01T20:00:00Z'};
+      startsAt:scheduled('2026-11-01T19:00:00Z'),endsAt:scheduled('2026-11-01T20:00:00Z')};
   }
   async policy(c:RuntimeContext){this.check(c);return clone(this.policyValue);}
   async joinScheduleHeld(c:RuntimeContext){this.check(c);return this.joinHeld;}
@@ -137,6 +141,32 @@ describe('main-only provider-neutral registration',()=>{
   expect(await f.service.resolveJoin(ctx,ref)).toEqual({ok:false,reason:'repair-required'});
   f.repo.joinHeld=false;
   expect(await f.service.resolveJoin(ctx,ref)).toEqual({ok:true,url:'https://zoom.example.test/private/registrant-1'});
+  expect(f.posts).toHaveLength(1);
+ });
+ it.each([
+  ['meeting cancelled','cancelled'],
+  ['attendee cancelled','not-registered'],
+  ['meeting moved later','too-early'],
+  ['meeting moved earlier','repair-required'],
+  ['policy changed','repair-required'],
+ ] as const)('does not disclose a link evaluated before %s',async(change,reason)=>{
+  const f=fixture(),id=await approved(f);
+  const originalRow=clone(f.repo.rows.get(id)!);
+  f.repo.policyValue.joinEarlyMinutes=10;
+  f.advance(51*60_000);
+  f.audience.authorize.mockResolvedValueOnce(undefined).mockImplementationOnce(async()=>{
+   if(change==='meeting cancelled')f.repo.state='cancelled';
+   if(change==='attendee cancelled')await f.service.cancelRegistration(ctx,id);
+   if(change==='meeting moved later')f.repo.scheduleOffset=2*60*60_000;
+   if(change==='meeting moved earlier')f.repo.scheduleOffset=-15*60_000;
+   if(change==='policy changed')f.repo.policyValue.revision='policy-2';
+  });
+  await expect(f.service.resolveJoin(ctx,ref)).resolves.toMatchObject({ok:false,reason});
+
+  f.repo.state='scheduled';
+  f.repo.rows.set(id,originalRow);
+  if(f.repo.scheduleOffset>0)f.advance(f.repo.scheduleOffset);
+  await expect(f.service.resolveJoin(ctx,ref)).resolves.toEqual({ok:true,url:'https://zoom.example.test/private/registrant-1'});
   expect(f.posts).toHaveLength(1);
  });
  it('sameEmail provenance update requires confirmation but recreates no provider registration',async()=>{

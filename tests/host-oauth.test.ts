@@ -10,7 +10,7 @@ function fixture(){
   let state='ready';const grant={accessToken:'old',refreshToken:'old-refresh',expiresAt:'2020-01-01T00:00:00Z',scopes:[],accountId:'account',hostUserId:'host'};
   vi.spyOn(store,'read').mockImplementation(async()=>({id:'grant',version:'v1',state,grant}));
   const mark=vi.spyOn(store,'state').mockImplementation(async(_ctx,_id,value)=>{state=value;});
-  vi.spyOn(store,'replace').mockImplementation(async()=>{state='ready';});
+  vi.spyOn(store,'replace').mockImplementation(async()=>{state='ready';return 'v2';});
   const fetcher=vi.fn(async()=>new Response(JSON.stringify({access_token:'fresh',refresh_token:'fresh-refresh',expires_in:3600,scope:'read'})));
   return {...h,store,mark,fetcher};
 }

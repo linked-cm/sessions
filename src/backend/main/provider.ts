@@ -42,7 +42,13 @@ export class MainZoomConnector implements SessionProvider<ZoomSettingsV1>{
       tokenAccountId=grant.accountId;
       return grant;
     };
-    const access={token,refreshRejectedAccessToken:token};
+    const access={token,refreshRejectedAccessToken:token,
+      recordRejectedAccessToken:async(candidate:typeof ctx,connectionId:string,rejected:ZoomRequestGrant)=>{
+        await this.store.admit(candidate,'read');
+        await this.options.authorize(candidate,operation,target);
+        await currentConnection(candidate,rejected.accountId);
+        await this.options.oauth.recordRejectedToken(candidate,connectionId,rejected);
+      }};
     const transport=this.options.fetcher??this.options.oauth.fetcher;
     const fetcher:typeof fetch=async(...args)=>{const response=await transport(...args);
       if(response.status===429&&connectionKey){const raw=response.headers.get('retry-after');if(raw){const number=Number(raw),until=Number.isFinite(number)&&number>=0?

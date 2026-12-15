@@ -66,14 +66,16 @@ export class MainZoomOAuth {
       if(until!==undefined&&until>this.now().getTime())throw new ZoomApiError(429,'provider-backoff',new Date(until).toISOString());
       const current=await this.grants.read(ctx,connectionId);
       if(current.state!=='ready'||current.connectionHealth==='disconnected')throw new ZoomApiError(409,'grant-disconnected');
-      let grant=current.grant;
+      let {grant,version}=current;
       if(rejectedGrant&&(grant.accountId!==rejectedGrant.accountId||grant.hostUserId!==rejectedGrant.hostUserId))throw new ZoomApiError(409,'grant-disconnected');
       // A concurrent request may already have replaced the rejected credential.
-      if(grant.accessToken===rejectedGrant?.accessToken||parseInstant(grant.expiresAt).getTime()<=this.now().getTime()+30_000){
+      const tokenWasRejected=grant.accessToken===rejectedGrant?.accessToken&&
+        (rejectedGrant.version===undefined||rejectedGrant.version===version);
+      if(tokenWasRejected||parseInstant(grant.expiresAt).getTime()<=this.now().getTime()+30_000){
         try{
           const refreshed=await this.tokenRequest(ctx,'read',{grant_type:'refresh_token',refresh_token:grant.refreshToken},()=>this.grants.state(ctx,connectionId,'uncertain'));
           grant={...refreshed,hostUserId:grant.hostUserId,accountId:grant.accountId};
-          await this.grants.replace(ctx,connectionId,current.version,grant);
+          version=await this.grants.replace(ctx,connectionId,current.version,grant);
         }catch(error){
           if(error instanceof ZoomApiError&&error.status===429){
             // A definite rate rejection did not rotate the credential. Preserve it,
@@ -87,7 +89,20 @@ export class MainZoomOAuth {
         }
       }
       await this.grants.admit(ctx,'read');
-      return {accessToken:grant.accessToken,hostUserId:grant.hostUserId,accountId:grant.accountId};
+      return {accessToken:grant.accessToken,hostUserId:grant.hostUserId,accountId:grant.accountId,version};
+    });
+  }
+  async recordRejectedToken(context:AuthorizedMainContext,connectionId:string,rejected:ZoomRequestGrant):Promise<void>{
+    const {version,accountId,hostUserId,accessToken}=rejected;
+    const ctx=await this.grants.admit(context,'read');
+    identifier(connectionId);
+    if(!version)return;
+    await this.grants.coordinator.run(this.grants.key(ctx,'grant',connectionId),async()=>{
+      const current=await this.grants.read(ctx,connectionId);
+      if(current.state==='ready'&&current.version===version&&current.grant.accountId===accountId&&
+        current.grant.hostUserId===hostUserId&&current.grant.accessToken===accessToken){
+        await this.grants.state(ctx,connectionId,'disconnected',version);
+      }
     });
   }
   async begin(context:AuthorizedMainContext,connectionId:string,redirectUri:string):Promise<string>{

@@ -54,7 +54,9 @@ uses the original account and host and rechecks its target authorization before 
 Mutations retain their existing outcome and reconciliation path.
 
 An unresolved rotation requires reauthorization. The organizer reports an uncertain
-rotation as unavailable and a definitive rejection as disconnected. Reauthorization
+rotation or a missing bound grant as unavailable. When Zoom explicitly rejects the
+replacement token, the app marks the still-current grant disconnected. A delayed
+rejection cannot change a more recent authorization. Reauthorization
 preserves the existing connection's identity and refuses a different Zoom account.
 
 Creates/edits record attributed encrypted domain evidence before external mutation.

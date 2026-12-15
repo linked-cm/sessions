@@ -25,6 +25,7 @@ export interface RegistrationWorkflowOptions<Context extends RuntimeContext> {
 }
 export interface RegistrationRunPort<Context extends RuntimeContext> {
   run<T>(ctx:Context,account:RegistrationAccount,target:RegistrationTarget,operation:()=>Promise<T>):Promise<T>;
+  readJoin?<T>(ctx:Context,account:RegistrationAccount,target:RegistrationTarget,operation:()=>Promise<T>):Promise<T>;
   checkpoint(ctx:Context):Promise<void>;
 }
 interface Request<Context extends RuntimeContext> {ctx:Context;account:RegistrationAccount;target:RegistrationTarget;policy:RegistrationPolicy;confirmation?:{committed:boolean;assertCurrent():Promise<void>}}
@@ -485,23 +486,41 @@ export class RegistrationWorkflow<Context extends RuntimeContext> {
     ctx=await this.options.admit(ctx,'read');
     const account=await this.account(ctx),target=await this.options.repository.target(ctx,ref,'occurrence');
     const policy=await this.options.repository.policy(ctx,target);
-    await this.options.audience.authorize(ctx,{account,target,policy,action:'join'});
-    if(target.state==='cancelled')return {ok:false,reason:'cancelled'};
-    if(target.state==='ended')return {ok:false,reason:'ended'};
-    const rows=(await this.options.repository.list(ctx,target,account.personId)).filter(row=>this.matches(target,row)&&row.state!=='cancelled');
-    if(!rows.length)return {ok:false,reason:'not-registered'};
-    if(rows.length!==1)return {ok:false,reason:'repair-required'};
-    const row=rows[0]!;this.own(row,account);
-    if(!['ready','cancel-rejected'].includes(row.operationState))return {ok:false,reason:'repair-required'};
-    if(row.state==='pending'||row.state==='waitlisted')return {ok:false,reason:'pending'};
-    if(row.state==='rejected')return {ok:false,reason:'rejected'};
-    if(row.state!=='approved'||!row.privateJoinReference)return {ok:false,reason:'repair-required'};
-    if(policy.joinEarlyMinutes!==undefined&&this.now().getTime()<Date.parse(target.startsAt)-policy.joinEarlyMinutes*60_000){
-      return {ok:false,reason:'too-early',startsAtUtc:target.startsAt};
-    }
-    await this.options.admit(ctx,'read');
-    await this.options.audience.authorize(ctx,{account,target,policy,action:'join'});
-    if(await this.options.repository.joinScheduleHeld?.(ctx,target))return {ok:false,reason:'repair-required'};
-    return {ok:true,url:authorizedJoinUrl(this.options.codec.open(row.privateJoinReference,row.id+'|join'))};
+    const authorizeJoin=()=>this.options.audience.authorize(ctx,structuredClone({account,target,policy,action:'join'}));
+    await authorizeJoin();
+    if(target.state==='cancelled'||target.state==='ended')return {ok:false,reason:target.state};
+    ctx=await this.options.admit(ctx,'read');
+    await authorizeJoin();
+    const resolveCurrent=async():Promise<JoinResult>=>{
+      const currentAccount=await this.account(ctx);
+      if(currentAccount.accountId!==account.accountId||currentAccount.personId!==account.personId)throw denied();
+      const current=await this.options.repository.target(ctx,ref,'occurrence');
+      if(current.sessionId!==target.sessionId||canonicalMeeting(current)!==canonicalMeeting(target)||
+        current.ref.providerOccurrenceId!==target.ref.providerOccurrenceId||
+        !equalSet(current.coverageKeys,target.coverageKeys)||!equalSet(current.coveredOccurrenceIds,target.coveredOccurrenceIds)){
+        return {ok:false,reason:'repair-required'};
+      }
+      if(current.state==='cancelled'||current.state==='ended')return {ok:false,reason:current.state};
+      const currentPolicy=await this.options.repository.policy(ctx,current);
+      if(currentPolicy.revision!==policy.revision)return {ok:false,reason:'repair-required'};
+      const rows=(await this.options.repository.list(ctx,current,account.personId)).filter(row=>this.matches(current,row)&&row.state!=='cancelled');
+      if(!rows.length)return {ok:false,reason:'not-registered'};
+      if(rows.length!==1)return {ok:false,reason:'repair-required'};
+      const row=rows[0]!;this.own(row,account);
+      if(!['ready','cancel-rejected'].includes(row.operationState))return {ok:false,reason:'repair-required'};
+      if(row.state==='pending'||row.state==='waitlisted')return {ok:false,reason:'pending'};
+      if(row.state==='rejected')return {ok:false,reason:'rejected'};
+      if(row.state!=='approved'||!row.privateJoinReference)return {ok:false,reason:'repair-required'};
+      if(currentPolicy.joinEarlyMinutes!==undefined&&this.now().getTime()<Date.parse(current.startsAt)-currentPolicy.joinEarlyMinutes*60_000){
+        return {ok:false,reason:'too-early',startsAtUtc:current.startsAt};
+      }
+      // An audience decision made for a changed schedule must be obtained again on the next request.
+      if(current.state!==target.state||current.startsAt!==target.startsAt||current.endsAt!==target.endsAt||
+        await this.options.repository.joinScheduleHeld?.(ctx,current))return {ok:false,reason:'repair-required'};
+      return {ok:true,url:authorizedJoinUrl(this.options.codec.open(row.privateJoinReference,row.id+'|join'))};
+    };
+    return this.options.run.readJoin
+      ? this.options.run.readJoin(ctx,account,target,resolveCurrent)
+      : this.options.run.run(ctx,account,target,resolveCurrent);
   }
 }
